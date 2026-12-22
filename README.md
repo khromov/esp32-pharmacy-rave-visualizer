@@ -1,6 +1,6 @@
 # Pharmacy Rave Visualizer
 
-Pharmacy rave visualizer for the [Waveshare ESP32-S3-Touch-AMOLED-1.43C](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.43C). Reacts to music via the microphone. Tap the screen to change scenes.
+Pharmacy rave visualizer for the [Waveshare ESP32-S3-Touch-AMOLED-1.43C](https://www.waveshare.com/esp32-s3-touch-amoled-1.43c.htm?&aff_id=202794) (affiliate link). Reacts to music via the microphone. Tap the screen to change scenes.
 
 ![All eleven scenes, one after another](scenes.gif)
 
