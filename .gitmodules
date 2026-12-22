@@ -1,0 +1,4 @@
+[submodule "PopkaStudio"]
+	path = PopkaStudio
+	url = https://github.com/PopaSpinka/PopkaStudio.git
+	shallow = true
