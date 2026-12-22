@@ -87,6 +87,7 @@ static void molecules_enter() {
 
 static void molecules_step(float dt) {
   molecules_t += dt;
+  if (molecules_t > 768) molecules_t -= 768;  // (its hues and its roll come round there)
   // ---- Switching: every 8 beats, on the drop, and now and then when there are no beats at all ----
   molecules_quiet += dt, molecules_lastdrop += dt;
   if (A.drop && molecules_lastdrop > 3) molecules_burst(true), molecules_quiet = 0, molecules_slam = 0, molecules_lastdrop = 0;
@@ -201,6 +202,8 @@ static void molecules_step(float dt) {
       for (int cx = c0 < 0 ? 0 : c0; cx <= c1 && cx < MOLECULES_CELL; cx++) molecules_cell[cy * MOLECULES_CELL + cx] |= 1u << a;
   }
   molecules_tick += dt * (15 + 8 * A.E);
+  const float round = 6.0f * strlen(MOLECULES_DEF[0].tick) * strlen(MOLECULES_DEF[1].tick);  // (both tickers start over)
+  if (molecules_tick > round) molecules_tick -= round;
 }
 
 static void molecules_render(uint8_t *v, uint8_t *h, int j0, int j1) {

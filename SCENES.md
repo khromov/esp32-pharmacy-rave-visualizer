@@ -6,7 +6,7 @@ show adds a slowly cycling hue to every LED (`ghue`, plus jumps on beats and dro
 *offsets* — parts of one picture keep their relation while the whole thing cycles through the rainbow. Only LEDs whose
 middle lies within 32.6 LEDs of the middle are on the glass.
 
-The show moves on every 16 beats (or 30 s), dissolving one scene into the next; a tap or BOOT skips.
+The show moves on every 16 beats (after 8 s at least; without a beat, after 30 s), dissolving one scene into the next; a tap or BOOT skips.
 
 | Scene | What |
 |---|---|
@@ -60,9 +60,9 @@ them).
 - `A.lvl[32]` — each band 0..1 (60 Hz … 10 kHz, log), automatic gain: the loudest band near 1.
 - `A.E`, `A.BASS`, `A.MID`, `A.TREB` — smoothed 0..1 (typical music: 0.2–0.6).
 - `A.beat` (this frame), `A.beat_str` (0.25..1), `A.K` — the kick: jumps to the strength on a beat, decays in ~0.16 s.
-- `A.drop` — a drop this frame (rare: the loudness jumped well over its average). Make it spectacular.
+- `A.drop` — a drop this frame (rare: the loudness jumped well over its average, or the beat came back strong after a breakdown). Make it spectacular.
 - `A.bpm` (80–160, 0 — no steady beat), `A.since_beat` (s; long = breakdown or silence), `A.loud_s`, `A.loud_l`
-  (dBFS, 0.3 s and 6 s averages), `A.beats` (count), `A.t` (s).
+  (dBFS, 0.3 s and 6 s averages), `A.beats` (count).
 
 ## The shared heavy background and the motif's distortion
 
@@ -101,7 +101,9 @@ fine: sample them at your own positions and scales. Run it with `python3` (numpy
   board**: it runs on one core before both start rendering, so whole-frame work there costs twice what it would in
   `render` — put per-LED work in `render`. Float divides are software on the S3 (~40+ cycles): multiply by a reciprocal.
 - **RAM**: ≤ 4 KB of static arrays per scene. Bigger buffers (a per-LED feedback buffer, particles…): `rave_alloc(n)`
-  once (PSRAM on the board), e.g. in `enter()` if still null. Never allocate in `render`.
+  once (PSRAM on the board), e.g. in `enter()` if still null. Never allocate in `render`. It can fail: check it.
+- **Clocks**: it runs for days. A `float` that only grows (`my_t += dt`) moves in steps after a day and then stops: wrap it where
+  the picture repeats (`fmodf(my_t + dt, 2 * RPI)`).
 - **Flash**: keyframes ≤ ~450 KB per scene (frames × w × h × 2 bytes), e.g. 48 frames of 66 × 66.
 
 ## Seeing it: the simulator (no board needed)
@@ -123,7 +125,7 @@ Look at frames around single beats (a 0.5 s window, ~10 frames) to see the hits,
 
 ## On the board
 
-Serial commands (115200): `scene NAME`, `auto` (hold / resume switching), `bg N`, `dbg`, `beats`, `perf`, `bench` (each
+Serial commands (115200): `scene NAME` (or its number), `auto` (hold / resume switching), `bg N`, `dbg`, `beats`, `perf`, `bench` (each
 building block's cycles per LED). `python3 tools/halo_serial.py PORT --cmd "scene dna" --shot dna.png` sends them and
 saves a screenshot. The show keeps the board busy: a command may run seconds late.
 

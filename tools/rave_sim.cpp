@@ -12,6 +12,7 @@
 #include "scenes.h"
 #include "rave_show.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -30,18 +31,19 @@ static std::vector<float> read_wav(const char *path, int &sr) {
   std::vector<float> out;
   for (size_t o = 12; o + 8 <= d.size();) {
     const uint32_t len = u32(o + 4);
-    if (!memcmp(&d[o], "fmt ", 4)) ch = u16(o + 10), sr = u32(o + 12), bits = u16(o + 22);
+    if (!memcmp(&d[o], "fmt ", 4) && o + 24 <= d.size()) ch = u16(o + 10), sr = u32(o + 12), bits = u16(o + 22);
     if (!memcmp(&d[o], "data", 4)) {
-      if (bits != 16) fprintf(stderr, "16-bit PCM only\n"), exit(1);
-      const size_t frames = rmin(len, d.size() - o - 8) / (2 * ch);
+      if (bits != 16 || ch < 1 || sr < 1) fprintf(stderr, "16-bit PCM only\n"), exit(1);
+      const size_t frames = std::min<size_t>(len, d.size() - o - 8) / (2 * ch);
       for (size_t i = 0; i < frames; i++) {
         float s = 0;
         for (int c = 0; c < ch; c++) s += (int16_t)u16(o + 8 + (i * ch + c) * 2);
         out.push_back(s / ch);
       }
     }
-    o += 8 + len + (len & 1);
+    o += 8 + (size_t)len + (len & 1);
   }
+  if (out.empty()) fprintf(stderr, "no sound in %s\n", path), exit(1);
   return out;
 }
 
@@ -87,19 +89,20 @@ int main(int argc, char **argv) {
     else if (k == "--gain-db") gain_db = atof(argv[a + 1]);
     else if (k == "--fps") fps = atof(argv[a + 1]);
   }
+  if (!(fps >= 1)) return fprintf(stderr, "--fps: 1 or more\n"), 1;
   int sr = 22050;
   const std::vector<float> src = read_wav(wav, sr);
   // To 22 050 Hz (linear), at the level a microphone across the room would hear it
   const float g = powf(10, gain_db / 20), step = (float)sr / 22050;
   std::vector<int16_t> s((size_t)(src.size() / step));
   for (size_t i = 0; i < s.size(); i++) {
-    const float x = i * step;
+    const double x = i * (double)step;  // (a float runs out of digits in a long file)
     const size_t a = (size_t)x;
-    const float fr = x - a, y = (a + 1 < src.size() ? src[a] + (src[a + 1] - src[a]) * fr : src[a]) * g;
+    const float fr = (float)(x - a), y = (a + 1 < src.size() ? src[a] + (src[a + 1] - src[a]) * fr : src[a]) * g;
     s[i] = (int16_t)rmax(-32768, rmin(32767, y));
   }
   const float len = s.size() / 22050.0f;
-  if (to < 0 || to > len) to = len;
+  if (to < 0 || to > len - 1 / fps) to = len - 1 / fps;  // (the last frame)
   rave_init();
   audio_init(22050);
   if (scene) {
@@ -132,7 +135,7 @@ int main(int argc, char **argv) {
     beats += A.beat, drops += A.drop;
     if (A.drop) drop_t.push_back(f * dt);
     show_step(dt);
-    show_render(0, LG - 1);
+    show_render(0, LG / 2 - 1), show_render(LG / 2, LG - 1);  // (two halves, as the board's two cores)
     bool hit = false;
     for (int w : want) hit |= w == f;
     if (!hit) continue;
@@ -140,6 +143,7 @@ int main(int argc, char **argv) {
     char name[64];
     snprintf(name, sizeof name, "f_%05d.rgb", f);
     FILE *o = fopen((out + "/" + name).c_str(), "wb");
+    if (!o) return fprintf(stderr, "can't write to %s\n", out.c_str()), 1;
     fwrite(img.data(), 1, img.size(), o);
     fclose(o);
     fprintf(idx, "%s %.2f %s %s E=%.2f bass=%.2f K=%.2f%s%s bpm=%.0f\n", name, f * dt, SCENES[show_to >= 0 ? show_to : show_scene].name,

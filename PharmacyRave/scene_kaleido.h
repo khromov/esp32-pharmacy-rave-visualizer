@@ -110,18 +110,15 @@ static inline float kaleido_plus(float x, float y) {  // the plus-sign distance 
 
 static void kaleido_enter() {
   if (!kal_tv) {
-    kal_tv = (uint16_t *)rave_alloc(KAL_NL * KAL_NA * 2), kal_th = (uint8_t *)rave_alloc(KAL_NL * KAL_NA);
-    kal_sv = (uint8_t *)rave_alloc(KAL_WN * 2);
-    if (kal_sv) kal_sh = kal_sv + KAL_WN;
-    kal_kc = (uint8_t *)rave_alloc(CROSS_N * KAL_KN), kal_kok = 0;
-    kal_la = (uint16_t *)rave_alloc(LN * 2);
-    if (kal_la)
-      for (int k = 0; k < LN; k++) {
-        const float u = k % LG + 0.5f - LMID, w = k / LG + 0.5f - LMID, a = atan2f(u, -w) * (256 / (2 * RPI));
-        kal_la[k] = (uint16_t)((int)((a < 0 ? a + 256 : a) * 1024) & 0xFFFF);  // (mod 64 units: the low 16 bits)
-      }
+    uint8_t *m = (uint8_t *)rave_alloc(KAL_NL * KAL_NA * 3 + LN * 2 + KAL_WN * 2 + CROSS_N * KAL_KN);  // (all of it or none)
+    if (!m) return;
+    kal_tv = (uint16_t *)m, m += KAL_NL * KAL_NA * 2, kal_la = (uint16_t *)m, m += LN * 2;
+    kal_th = m, m += KAL_NL * KAL_NA, kal_sv = m, kal_sh = m + KAL_WN, m += KAL_WN * 2, kal_kc = m, kal_kok = 0;
+    for (int k = 0; k < LN; k++) {
+      const float u = k % LG + 0.5f - LMID, w = k / LG + 0.5f - LMID, a = atan2f(u, -w) * (256 / (2 * RPI));
+      kal_la[k] = (uint16_t)((int)((a < 0 ? a + 256 : a) * 1024) & 0xFFFF);  // (mod 64 units: the low 16 bits)
+    }
   }
-  if (!kal_tv || !kal_th || !kal_sv || !kal_la || !kal_kc) return;
   memset(kal_tv, 0, KAL_NL * KAL_NA * 2), memset(kal_th, 0, KAL_NL * KAL_NA), memset(kal_sv, 0, KAL_WN * 2);
   for (int i = 0; i < KAL_NL; i++) kal_lr[i] = expf(KAL_L0 + i * KAL_LD);
   for (int ri = 0; ri < KAL_NR; ri++) kal_iR[ri] = 1 / ((ri + 0.5f) * KAL_DR);
@@ -265,7 +262,7 @@ static void kaleido_stamp_mandala(float gain, int hu) {
 }
 
 static void kaleido_step(float dt) {
-  if (!kal_tv || !kal_th || !kal_sv || !kal_la || !kal_kc) return;
+  if (!kal_tv) return;
   // What the music did: a kick shoves the tunnel out, flips the cross, stamps an outline; a strong one whips the
   // kaleidoscope a quarter turn. A drop explodes it. A while without a kick while the music goes on (a breakdown)
   // breathes it in
@@ -388,7 +385,7 @@ static void kaleido_step(float dt) {
 }
 
 static void kaleido_render(uint8_t *v, uint8_t *h, int j0, int j1) {
-  if (!kal_tv || !kal_th || !kal_sv || !kal_la || !kal_kc) {
+  if (!kal_tv) {
     for (int j = j0; j <= j1; j++) memset(v + j * LG, 0, LG), memset(h + j * LG, 0, LG);
     return;
   }

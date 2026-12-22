@@ -37,6 +37,8 @@ static bool au_beat, au_drop, log_beats, au_warm;  // (au_warm: the loudness ave
 static uint32_t au_warm_ms, au_drop_ms;            // when the sound started; the last drop (one in 4 s at most)
 static void (*rave_logf)(const char *fmt, ...);  // where "beats" logs (the board: halo_logf)
 static float au_str;
+static float au_bpm, au_loud_s = -90, au_loud_l = -90;  // (A's, as the analysis runs: audio_frame passes them on)
+static uint32_t au_heard_ms;                             // the last spectrum
 #define IOI_N 48
 static float ioi[IOI_N];
 static uint32_t bt[6];
@@ -67,7 +69,7 @@ static void audio_init(int rate) {
     const float fc = sqrtf(flo * fhi);
     b_tilt[b] = fc > 1000 ? 3.0f * log2f(fc / 1000) : 0;
   }
-  A.loud_s = A.loud_l = -90;
+  au_loud_s = au_loud_l = -90, au_warm = false;
 }
 static void fft_run() {
   for (int len = 2; len <= FFT_N; len <<= 1) {
@@ -108,25 +110,25 @@ static void onset(float flux, float loud, float dt, uint32_t now) {
     if (bt_n >= 4 && ioi[pk] > 0.8f) {
       const float l = pk > 0 ? ioi[pk - 1] : ioi[pk], r = pk < IOI_N - 1 ? ioi[pk + 1] : ioi[pk];
       const float den = l - 2 * ioi[pk] + r, off = den < 0 ? 0.5f * (l - r) / den : 0;
-      A.bpm = 60 / (0.375f + (pk + 0.5f + off) / IOI_N * 0.375f);
+      au_bpm = 60 / (0.375f + (pk + 0.5f + off) / IOI_N * 0.375f);
     }
     // A drop is also the beat coming back strong after a breakdown (2.5 s or more without one, the music still there):
     // after a riser the loudness hardly jumps, the kick does
-    if (last_beat_ms && now - last_beat_ms > 2500 && au_str >= 0.5f && A.loud_l > TOP_MIN - 12 && now - au_drop_ms > 4000)
+    if (last_beat_ms && now - last_beat_ms > 2500 && au_str >= 0.5f && au_loud_l > TOP_MIN - 12 && now - au_drop_ms > 4000)
       au_drop = true, au_drop_ms = now;
     last_beat_ms = now;
-    if (log_beats && rave_logf) rave_logf("beat %.2f (flux %.2f, mean %.2f, sd %.2f) bpm %.0f\n", au_str, flux, fl_mean, sd, A.bpm);
+    if (log_beats && rave_logf) rave_logf("beat %.2f (flux %.2f, mean %.2f, sd %.2f) bpm %.0f\n", au_str, flux, fl_mean, sd, au_bpm);
   }
   const float a = dt / 0.8f;
   fl_mean += (flux - fl_mean) * a;
   fl_var += ((flux - fl_mean) * (flux - fl_mean) - fl_var) * a;
-  if (!au_warm) A.loud_s = A.loud_l = loud, au_warm = true, au_warm_ms = now;  // (from -90 the first sound would look like a drop)
-  A.loud_s += (loud - A.loud_s) * (dt / 0.3f);
-  A.loud_l += (loud - A.loud_l) * (dt / 6.0f);
-  if (now - au_warm_ms < 3000) A.loud_l = A.loud_s;  // (the first 3 s: the long average follows, no jump builds up)
-  if (A.loud_s - A.loud_l > 7 && A.loud_s > TOP_MIN - 8 && now - au_warm_ms > 3000 && now - au_drop_ms > 4000)
-    au_drop = true, au_drop_ms = now, A.loud_l = A.loud_s - 2;  // (once per jump; not while the averages settle)
-  if (now - last_beat_ms > 2500 && bt_n) A.bpm = 0, bt_n = 0, memset(ioi, 0, sizeof ioi);
+  if (!au_warm) au_loud_s = au_loud_l = loud, au_warm = true, au_warm_ms = now;  // (from -90 the first sound would look like a drop)
+  au_loud_s += (loud - au_loud_s) * (dt / 0.3f);
+  au_loud_l += (loud - au_loud_l) * (dt / 6.0f);
+  if (now - au_warm_ms < 3000) au_loud_l = au_loud_s;  // (the first 3 s: the long average follows, no jump builds up)
+  if (au_loud_s - au_loud_l > 7 && au_loud_s > TOP_MIN - 8 && now - au_warm_ms > 3000 && now - au_drop_ms > 4000)
+    au_drop = true, au_drop_ms = now, au_loud_l = au_loud_s - 2;  // (once per jump; not while the averages settle)
+  if (now - last_beat_ms > 2500 && bt_n) au_bpm = 0, bt_n = 0, memset(ioi, 0, sizeof ioi);
 }
 
 static void analyze(uint32_t now) {
@@ -181,20 +183,23 @@ static void analyze(uint32_t now) {
   au_tgt_new = true;
 }
 
-// Samples as they come (mono 16-bit, au_rate); now — ms. At most 2 spectra a frame (after a stall the rest are skipped)
+// Samples as they come (mono 16-bit, au_rate); now — ms. At most 8 spectra a frame (after a long stall the rest are skipped)
 static void audio_push(const int16_t *s, int n, uint32_t now) {
   for (int i = 0; i < n; i++) {
     au_hist[au_at] = s[i], au_at = (au_at + 1) & (FFT_N - 1);
     if (++au_fresh >= HOP) {
       au_fresh = 0;
-      if (au_runs++ < 2) analyze(now);
+      if (au_runs++ < 8) analyze(now);
+      au_heard_ms = now;
     }
   }
 }
 // Once a frame: A from what was heard since the last one
 static void audio_frame(float dt, uint32_t now) {
   au_runs = 0;
-  A.t += dt;
+  if ((int32_t)(now - au_heard_ms) > 500)  // (the samples stopped: quiet, not the last spectrum for good)
+    memset(au_tgt, 0, sizeof au_tgt), au_bpm = 0, bt_n = 0, memset(ioi, 0, sizeof ioi), au_loud_s = au_loud_l = -90, au_warm = false;
+  A.bpm = au_bpm, A.loud_s = au_loud_s, A.loud_l = au_loud_l;
   const float up = 1 - expf(-dt / 0.02f);
   for (int b = 0; b < NB; b++) {
     const float t = au_tgt[b];

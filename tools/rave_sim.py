@@ -79,8 +79,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--make-track", metavar="WAV")
     ap.add_argument("--wav", default=os.path.join(ROOT, "build", "rave", "track.wav"))
-    ap.add_argument("--scene", help="that scene alone, held; without it — the whole show switching")
-    ap.add_argument("--solo", help="build only this scene (implies --scene)")
+    ap.add_argument("--scene", choices=IDS, metavar="NAME", help="that scene alone, held; without it — the whole show switching")
+    ap.add_argument("--solo", choices=IDS, metavar="NAME", help="build only this scene (implies --scene)")
     ap.add_argument("--from", dest="t0", type=float, default=0.5)
     ap.add_argument("--to", dest="t1", type=float, default=-1)
     ap.add_argument("--count", type=int, default=12)
@@ -89,6 +89,8 @@ def main():
     ap.add_argument("--sheet", default=os.path.join(ROOT, "build", "rave", "sheet.png"))
     ap.add_argument("--full", action="store_true", help="tiles at full size (466 px), not half")
     a = ap.parse_args()
+    if a.count < 1:
+        ap.error("--count: 1 or more")
     if a.make_track:
         return make_track(a.make_track)
     if not os.path.exists(a.wav):
@@ -108,6 +110,8 @@ def main():
         sys.stderr.write(r.stderr)
         sys.exit(1)
     rows = [l.split(" ", 3) for l in open(os.path.join(out, "index.txt")).read().splitlines()]
+    if not rows:
+        sys.exit("no frames there: check --from and --to against the track's length")
     size = 466 if a.full else 233
     cap = 30
     cols = min(a.cols, len(rows))

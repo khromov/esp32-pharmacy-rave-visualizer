@@ -30,6 +30,10 @@ static void ecg_enter() {
 }
 static void ecg_step(float dt) {
   ec_t += dt;
+  if (ec_t > 1024) {  // (keep the times small: a float's precision; 1024 s — ec_gh goes round exactly)
+    ec_t -= 1024;
+    for (int n = 0; n < 3; n++) ec_beats[n] -= 1024;
+  }
   if (A.beat) {
     memmove(ec_beats + 1, ec_beats, 2 * sizeof(float)), memmove(ec_amp + 1, ec_amp, 2 * sizeof(float));
     ec_beats[0] = ec_t, ec_amp[0] = 0.6f + 0.5f * A.beat_str;

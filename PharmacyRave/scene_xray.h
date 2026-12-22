@@ -358,7 +358,7 @@ static void xr_pick_move(bool hype) {
 // A step of the dance: the next pose of the move (a new move every 8 steps)
 static void xr_step_pose(float len) {
   xr_from = xr_cur, xr_tt = 0, xr_tlen = len;
-  if (++xr_k >= 8) xr_pick_move(xr_hype > 0.4f);
+  if (++xr_k >= 8) xr_pick_move(xr_hype > 0.4f), xr_k = 0;
   const XrMove &mv = XR_MOVES[xr_move];
   const uint8_t s = mv.s[xr_k % mv.n];
   if (((s & XR_M) != 0) ^ (xr_mirror != 0)) xr_mirrored(XR_POSES[s & 0x7F], xr_to);
@@ -386,9 +386,11 @@ static void xr_bolt_to(float tx, float ty) {
 
 static void xray_enter() {
   if (!xr_prim) {
-    xr_prim = (XrPrim *)rave_alloc(XR_NP * sizeof(XrPrim));
-    for (int n = 0; n < 2; n++) xr_bone_h[n] = (uint8_t *)rave_alloc(LN), xr_fl_h[n] = (uint8_t *)rave_alloc(XR_FG * XR_FG);
-    xr_sku = (int8_t *)rave_alloc(XR_SKW * XR_SKH), xr_skj = (int8_t *)rave_alloc(XR_SKW * XR_SKH);
+    uint8_t *m = (uint8_t *)rave_alloc(XR_NP * sizeof(XrPrim) + 2 * (LN + XR_FG * XR_FG + XR_SKW * XR_SKH));
+    if (!m) return;
+    xr_prim = (XrPrim *)m, m += XR_NP * sizeof(XrPrim);
+    for (int n = 0; n < 2; n++) xr_bone_h[n] = m, m += LN, xr_fl_h[n] = m, m += XR_FG * XR_FG;
+    xr_sku = (int8_t *)m, xr_skj = (int8_t *)m + XR_SKW * XR_SKH;
     xr_skull_init();
   }
   xr_cur = xr_from = xr_to = XR_POSES[XP_REST], xr_tt = 1, xr_tlen = 0.15f;
@@ -400,8 +402,10 @@ static void xray_enter() {
 }
 
 static void xray_step(float dt) {
-  if (!xr_prim) xray_enter();
-  xr_t += dt, xr_since += dt, xr_sb += dt;
+  if (!xr_prim) return;  // (no memory for it)
+  xr_t += dt;
+  if (xr_t > 40 * RPI) xr_t -= 40 * RPI, xr_zap_at -= 40 * RPI;  // (its sines: whole turns in 40π)
+  xr_since += dt, xr_sb += dt;
   const float period = A.bpm > 0 ? 60 / A.bpm : 0.5f;
   xr_groove = A.bpm > 0 ? 1 : rmax(0, xr_groove - dt / 8);
   // ---- the drop (also the beat coming back strong after a breakdown): the electrocution ----
@@ -468,7 +472,7 @@ static void xray_step(float dt) {
     P.head += (rrandf() - 0.5f) * j, P.lean += (rrandf() - 0.5f) * j * 0.3f, P.py += (rrandf() - 0.5f) * 2 * zw;
     P.jaw = rrandf() < 0.5f ? 1 : 0.2f;
   }
-  xr_sway += dt * (A.bpm > 0 ? A.bpm / 60 * RPI : 2.0f);
+  xr_sway = fmodf(xr_sway + dt * (A.bpm > 0 ? A.bpm / 60 * RPI : 2.0f), 4 * RPI);
   const float hop = xr_hype * A.K * 3.5f;  // (after a drop the kick makes it jump; before, it dips)
   P.py += (1 - xr_hype) * A.K * 2.2f;
   P.px += (0.6f + 1.4f * A.BASS) * sinf(xr_sway * 0.5f) * (1 - xr_idle);

@@ -86,7 +86,7 @@ static void heart_enter() {
   heart_pump(0.6f, 0.4f);  // (it arrives beating)
 }
 static void heart_step(float dt) {
-  heart_t += dt, heart_quiet += dt, heart_since_pump += dt, heart_last_drop += dt;
+  heart_t = fmodf(heart_t + dt, 40 * RPI), heart_quiet += dt, heart_since_pump += dt, heart_last_drop += dt;
   heart_v0t += dt, heart_v1t += dt;
   const float period = A.bpm > 0 ? 60 / A.bpm : 0.47f;
   // The tension: music without a kick (a breakdown) builds it; beats or silence let it go
@@ -170,7 +170,7 @@ static void heart_step(float dt) {
   heart_vbase = 55 + 50 * A.BASS + 30 * heart_tension + 60 * heart_drop;
   heart_crack = heart_drop > 0.45f ? heart_drop : 0;
   heart_rainbow = heart_drop > 0.3f ? (heart_drop - 0.3f) * 1.43f : 0, heart_rb_ph = heart_drop_t * 300;
-  heart_crk += 77;
+  heart_crk = (heart_crk + 77) & 255;
   // The pulses race out along the arteries
   const float speed = 80 + 40 * A.E + 60 * heart_drop + 40 * heart_tension;
   int live = 0;  // (the live ones packed at the front: render loops over heart_np of them)

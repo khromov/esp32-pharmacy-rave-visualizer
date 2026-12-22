@@ -70,7 +70,6 @@ static inline void *rave_alloc(size_t n) {
 
 // ---------- What the music is doing (rave_audio.h fills it once a frame) ----------
 struct RaveAudio {
-  float t;                 // seconds since the start
   float lvl[NB];           // each band 0..1 (automatic gain: the loudest band sits near 1), up fast, down 1.6 a second
   float E, BASS, MID, TREB;  // smoothed 0..1: all bands, 60–140 Hz, ~200 Hz–2 kHz, ~3–10 kHz
   float K;                 // the kick: jumps to the beat's strength on each beat, decays (~0.16 s)
@@ -220,7 +219,9 @@ struct BgRing {
 };
 struct Bg {
   int mode, beats;
-  float t, tun, rot, amp, flood, strobe, rays_w;
+  float tun, tun3, tun7, rot;  // the flow outward (0..128; 3 and 7 times as fast — phases, 0..2π), the rays' turn (0..128)
+  float pa, pb, ph;            // the plasma's two waves (0..2π), its hue (0..256)
+  float amp, flood, strobe, rays_w;
   uint8_t flood_h, check;
   bool strobe_on;
   int strobe_f;
@@ -233,14 +234,16 @@ static Bg BG;
 static void bg_mode(int m) { BG.mode = m, BG.beats = 0; }
 static void bg_lock(int m) { bg_mode(m), BG.locked = true; }  // (a scene's enter(): this pattern only, until it leaves)
 static void bg_step(float dt) {
-  BG.t += dt;
+  // (each clock wraps where its picture repeats: a float that only grows moves in steps after a day and then stops)
+  BG.pa = fmodf(BG.pa + 1.3f * dt, 2 * RPI), BG.pb = fmodf(BG.pb + 1.1f * dt, 2 * RPI), BG.ph = fmodf(BG.ph + 30 * dt, 256);
+  const float flow = dt * (0.4f + 2.2f * A.E) + (A.beat ? 0.45f * A.beat_str : 0);
+  BG.tun = fmodf(BG.tun + flow, 128), BG.tun3 = fmodf(BG.tun3 + 3 * flow, 2 * RPI), BG.tun7 = fmodf(BG.tun7 + 7 * flow, 2 * RPI);
+  BG.rot = fmodf(BG.rot + dt * (0.15f + 0.9f * A.E) + (A.beat ? 0.08f * A.beat_str : 0), 128);
   BG.amp = rmin(225, 55 + 150 * A.BASS + 110 * A.K);
-  BG.tun += dt * (0.4f + 2.2f * A.E);
-  BG.rot += dt * (0.15f + 0.9f * A.E);
   BG.rays_w = 0.16f + 0.34f * A.BASS;
   BG.flood *= expf(-dt / 0.12f);
   if (A.beat) {
-    BG.tun += 0.45f * A.beat_str, BG.rot += 0.08f * A.beat_str, BG.check ^= 1;
+    BG.check ^= 1;
     for (int n = 0; n < 8; n++)  // a ring from the middle
       if (BG.rings[n].s <= 0.02f) {
         BG.rings[n] = {3, A.beat_str, (uint8_t)rrand()};
@@ -274,7 +277,7 @@ static inline void bg_at(int k, int i, int j, float &v, int &h) {
     }
     case BG_GRID:  // a grid of little plus signs, rippling out from the middle
       if (L_plus[k]) {
-        const float l = 0.5f + 0.5f * rsin(L_cd[k] * 1.1f - BG.tun * 7);
+        const float l = 0.5f + 0.5f * rsin(L_cd[k] * 1.1f - BG.tun7);
         v = (0.15f + 0.85f * l * l) * amp, h = (int)(L_cd[k] * 20);
       }
       break;
@@ -299,12 +302,12 @@ static inline void bg_at(int k, int i, int j, float &v, int &h) {
       break;
     }
     case BG_PLASMA: {
-      const float s = rsin(i * 0.23f + BG.t * 1.3f) + rsin(j * 0.19f - BG.t * 1.1f) + rsin(L_r[k] * 0.35f - BG.tun * 3);
+      const float s = rsin(i * 0.23f + BG.pa) + rsin(j * 0.19f - BG.pb) + rsin(L_r[k] * 0.35f - BG.tun3);
       const float x = (s + 3) * (1 / 6.0f);
-      v = amp * x * x, h = (int)(x * 160 + BG.t * 30);
+      v = amp * x * x, h = (int)(x * 160 + BG.ph);
       break;
     }
-    case BG_SPECTRUM: {  // the spectrum as rays from the middle, mirrored: the bass at the bottom
+    case BG_SPECTRUM: {  // the spectrum as rays from the middle, mirrored: the bass at the top
       const int a = L_a[k], m = a < 128 ? a : 255 - a, b = (m * NB) >> 7;
       const float len = 3 + A.lvl[b] * 30;
       if (L_r[k] < len) v = amp * (0.35f + 0.65f * L_r[k] / len), h = b * 8;
@@ -345,7 +348,7 @@ static void warp_step(float dt) {
     if (A.beat_str > 0.7f) W.scatter = rmax(W.scatter, 2.5f * A.beat_str);
   }
   if (A.drop) W.drop_env = 1, W.scatter = 5, warp_slices(1);
-  W.wave_ph += dt * (4 + 8 * A.E);
+  W.wave_ph = fmodf(W.wave_ph + dt * (4 + 8 * A.E), 2 * RPI);
   const float wa = 0.3f + 2.0f * A.BASS + 1.5f * W.drop_env;
   for (int j = 0; j < LG; j++) W.roff[j] = wa * rsin(j * 0.33f + W.wave_ph) + W.slice[j] * W.glitch;
   W.bulge = 0.45f * A.K + 0.35f * W.drop_env;

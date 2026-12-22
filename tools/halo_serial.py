@@ -44,11 +44,15 @@ def shot(s, path):
     while j < 0 and time.time() < end:
         buf += s.read(4096)
         j = buf.find(b"\n", i)
+    if i < 0 or j < 0:
+        sys.exit("no answer to shot (the board is busy, or not a Halo board): try again")
     w, h = map(int, buf[i + 5:j].split())
     need = w * h * 2
     data = buf[j + 1:]
     while len(data) < need + 32 and time.time() < end + 20:
         data += s.read(65536)
+    if len(data) < need:
+        sys.exit(f"shot: only {len(data)} of {need} bytes came: try again")
     px, tail = data[:need], data[need:]
     rgb = bytearray(w * h * 3)
     total = 0

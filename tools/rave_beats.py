@@ -5,7 +5,7 @@ tune it without a room's noise in the microphones (and laptop speakers have no b
   python3 tools/rave_beats.py --make-test build/beat120.wav   (a kick at 120 BPM, off-beat noise, a chord: 8 s)
 
 Prints the detected beats and the tempo the ECG would show (the test: 16 beats, 120–121). Analysis as on the board: 22 050 Hz, 1024-point Hann FFT
-every 256 samples (at most 2 per frame of --frame-ms, the rest skipped), 32 log bands 60 Hz–10 kHz, automatic gain.
+every 256 samples (at most 8 per frame of --frame-ms, the rest skipped), 32 log bands 60 Hz–10 kHz, automatic gain.
 """
 import argparse
 import wave
@@ -64,7 +64,10 @@ def main():
     if not a.wav:
         ap.error("a WAV file, or --make-test")
     with wave.open(a.wav) as w:
+        if w.getsampwidth() != 2:
+            ap.error("a 16-bit WAV, please")
         sr, x = w.getframerate(), np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float64)
+        x = x.reshape(-1, w.getnchannels()).mean(axis=1)  # (stereo is mixed down)
     t = np.arange(int(len(x) * RATE / sr)) / RATE
     x = np.interp(t, np.arange(len(x)) / sr, x) * 10 ** (a.gain_db / 20)
     win = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N) / N)
@@ -81,7 +84,7 @@ def main():
         if f != frame_of:
             frame_of, runs_in_frame = f, 0
         runs_in_frame += 1
-        if runs_in_frame > 2:
+        if runs_in_frame > 8:
             continue
         now = (f + 1) * per_frame / RATE  # (the board sees it at the end of the frame's update)
         seg = x[i - N:i]
@@ -118,6 +121,9 @@ def main():
                 bpm = 60 / (0.375 + (pk + 0.5 + off) / IOI_N * 0.375)
             beats.append((now, flux, bpm))
             last_beat = now
+        if now - last_beat > 2.5 and bt:  # (as the board: no beat for a while, the tempo starts over)
+            bt, bpm = [], 0.0
+            ioi[:] = 0
         al = dt / 0.8
         fl_mean += (flux - fl_mean) * al
         fl_var += ((flux - fl_mean) ** 2 - fl_var) * al

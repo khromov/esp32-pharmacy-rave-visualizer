@@ -10,7 +10,7 @@
 #pragma once
 
 // ---------- Glyphs ----------
-// The readouts' clock digits: 7 × 12, bold, the left column the highest bit (build/rave/marquee/font.py)
+// The readouts' clock digits: 7 × 12, bold, the left column the highest bit
 static const uint8_t marquee_big[][12] = {
     {0x3E, 0x7F, 0x63, 0x67, 0x67, 0x6B, 0x6B, 0x73, 0x73, 0x63, 0x7F, 0x3E},  // 0
     {0x0C, 0x1C, 0x3C, 0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x3F},  // 1
@@ -230,10 +230,10 @@ static void marquee_step(float dt) {
   if (A.drop && !(mq_kind == MQ_SLAM && mq_t < 1.5f)) marquee_start(MQ_SLAM);
   else if (A.drop) mq_zoom_k = 1;
   else if (mq_kind != MQ_SLAM && mq_kind != MQ_COUNT && mq_bpm > 0 && A.beats >= 4 && mq_quiet > 1.75f / bps &&
-           mq_quiet < 40 && mq_sound)
+           mq_bclk - mq_kick < 15 && mq_sound)
     mq_next_kind = MQ_COUNT, marquee_leave();
   if (mq_kind == MQ_COUNT && A.beat) marquee_leave();
-  if (mq_kind == MQ_COUNT && !mq_sound) marquee_leave();
+  if (mq_kind == MQ_COUNT && (!mq_sound || mq_bclk - mq_kick >= 17)) marquee_leave();  // (two phrases and no drop: on it goes)
 
   // The scroll (3×: 18 LEDs a character): a glide of a character a beat, and half a character lurched on each kick
   const float adv = 18;
@@ -379,7 +379,7 @@ static void marquee_render(uint8_t *v, uint8_t *h, int j0, int j1) {
   const float split = W.split, ch = mq_chase;
   const bool ghosts = split > 1.1f;  // (the hit itself: K over ~0.4)
   const int chi = rfloor(ch);
-  const uint8_t inv_h = (uint8_t)(mq_hb + 128 + (mq_sf / 6) * 85);
+  const uint8_t inv_h = (uint8_t)((int)mq_hb + 128 + mq_sf / 6 * 85);
   for (int j = j0; j <= j1; j++) {
     const float w = j + 0.5f - LMID;
     const bool band = w > mq_b0 && w < mq_b1, lab = w > mq_l0 && w < mq_l1, unit = w > mq_u0 && w < mq_u1;

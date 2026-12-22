@@ -8,17 +8,30 @@ static uint8_t sva[LN], sha[LN], svb[LN], shb[LN];  // the scene on screen, the 
 static int show_scene, show_to = -1, show_beats;
 static float show_trans, show_age;  // (ghue, flash: rave.h, so the scenes can read them)
 static bool show_auto = true, show_entered;
+static int show_want = -1;  // asked for during a dissolve: the next one after it
 
 // Start the dissolve into scene s (half a second; LEDs switch over in a random order)
 static void show_go(int s) {
-  if (show_to >= 0 || s == show_scene || s < 0 || s >= SCENE_N) return;
+  if (s < 0 || s >= SCENE_N) return;
+  if (show_to >= 0) {
+    show_want = s;
+    return;
+  }
+  if (s == show_scene) return;
   show_to = s, show_trans = 0;
   BG.locked = false;
   SCENES[s].enter();
   ghue += 70;
 }
+static void show_next() {  // the one after what is on, or coming
+  show_go(((show_want >= 0 ? show_want : show_to >= 0 ? show_to : show_scene) + 1) % SCENE_N);
+}
 static void show_step(float dt) {
-  if (show_to >= 0 && show_trans >= 1) show_scene = show_to, show_to = -1, show_age = 0, show_beats = 0;
+  if (show_to >= 0 && show_trans >= 1) {
+    show_scene = show_to, show_to = -1, show_age = 0, show_beats = 0;
+    const int s = show_want;
+    show_want = -1, show_go(s);
+  }
   flash *= expf(-dt / 0.07f);
   if (A.beat) {
     ghue += 10 * A.beat_str, show_beats++;
@@ -31,7 +44,7 @@ static void show_step(float dt) {
   // Next scene: 16 beats (8 s at least) or 30 s. Not on a drop: a scene's build-up (a countdown, a defib's charge, pills
   // gathering) pays off in that scene's own drop
   if (show_auto && show_to < 0 && ((show_beats >= 16 && show_age > 8) || show_age > 30))
-    show_go((show_scene + 1) % SCENE_N);
+    show_next();
   bg_step(dt);
   warp_step(dt);
   if (!show_entered) SCENES[show_scene].enter(), show_entered = true;

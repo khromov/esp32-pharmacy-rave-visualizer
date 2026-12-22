@@ -209,8 +209,8 @@ static int pills_ripest(uint8_t want, float min_age) {  // the oldest capsule of
 
 static void pills_enter() {
   if (!pills_g) {
-    pills_g = (PillsGran *)rave_alloc(sizeof(PillsGran) * PILLS_GN);
-    pills_gv = (uint8_t *)rave_alloc(LN), pills_gh = (uint8_t *)rave_alloc(LN);
+    pills_g = (PillsGran *)rave_alloc(sizeof(PillsGran) * PILLS_GN + 2 * LN);  // (one block: all of it or none)
+    if (pills_g) pills_gv = (uint8_t *)(pills_g + PILLS_GN), pills_gh = pills_gv + LN;
   }
   memset(pills_o, 0, sizeof pills_o), memset(pills_b, 0, sizeof pills_b), memset(pills_rows, 0, sizeof pills_rows);
   if (pills_g) memset(pills_g, 0, sizeof(PillsGran) * PILLS_GN), memset(pills_gv, 0, LN);

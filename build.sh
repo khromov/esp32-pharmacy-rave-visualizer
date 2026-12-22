@@ -17,6 +17,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+command -v arduino-cli > /dev/null || { echo "arduino-cli is missing: https://arduino.github.io/arduino-cli/latest/installation/"; exit 1; }
 [ -d "$POPKA/lib/Halo" ] || { echo "PopkaStudio is missing: git submodule update --init"; exit 1; }
 FLAGS="-DHALO_BOARD_AMOLED143C"
 if [ -n "$SOLO" ]; then
@@ -31,8 +32,8 @@ arduino-cli compile --fqbn "$FQBN" \
   --build-property "recipe.hooks.prebuild.9.pattern=/bin/cp -f \"$POPKA/boards/amoled143c/partitions.csv\" \"{build.path}/partitions.csv\"" \
   --build-property "upload.maximum_size=5242880" \
   --libraries "$POPKA/lib" --build-path "$OUT" "$SK" > "$LOG" 2>&1 || {
-    grep -E "(error|Error)" -A3 "$LOG" | grep -v "^--$" | head -40; tail -3 "$LOG"; echo "(full log: $LOG)"; exit 1; }
-grep -E "PharmacyRave/[a-z_]+\.(h|ino):[0-9]+:[0-9]+: warning" -A2 "$LOG" | head -20 || true
+    grep -E "(error|Error)" -A3 "$LOG" | grep -v "^--$" | head -40 || true; tail -3 "$LOG"; echo "(full log: $LOG)"; exit 1; }
+grep -E "PharmacyRave/[A-Za-z_]+\.(h|ino):[0-9]+:[0-9]+: warning" -A2 "$LOG" | head -20 || true
 grep -E "^Sketch uses|^Global" "$LOG"
 [ -n "$PORT" ] || exit 0
 [ -z "$SOLO" ] || { echo "(a --solo build is a check only: not flashed)"; exit 0; }

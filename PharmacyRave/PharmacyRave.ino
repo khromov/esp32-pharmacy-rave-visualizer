@@ -1,11 +1,11 @@
 // PharmacyRave — a music-reactive "European pharmacy sign" for the round Waveshare ESP32-S3-Touch-AMOLED-1.43C, on
 // PopkaStudio's lib/Halo. The whole round screen is an LED dot-matrix (66 × 66 dots, 7 px apart; the dark ones show as
-// a faint grid, as on a real panel), the colors cycle with the music. Scenes change by themselves (16 beats, a drop,
+// a faint grid, as on a real panel), the colors cycle with the music. Scenes change by themselves (16 beats or
 // 30 s) and dissolve into each other; a tap or BOOT — the next one. SCENES.md: how to add one.
 //
 // This file is only the board: the LEDs' dots on the AMOLED, the microphones, the two cores, the serial commands. The
 // show itself (rave.h, rave_audio.h, rave_show.h, scene_*.h) is plain C++ — tools/rave_sim.cpp runs it on a computer.
-// Serial (115200): "scene N|name", "auto" (switching on/off), "bg N", "dbg", "beats", "perf"; Halo's own ("shot" …).
+// Serial (115200): "scene N|name", "auto" (switching on/off), "bg N", "dbg", "beats", "perf", "bench"; Halo's own ("shot" …).
 
 #include <Halo.h>
 #include "rave.h"
@@ -70,19 +70,27 @@ static void render_worker(void *) {
 }
 
 static volatile bool mic_ok;
-static uint32_t mic_retry_at;
+static volatile uint32_t mic_at;  // when to start the microphones (update does it: the first frame, then again if they fail)
 // The microphones' samples are read and analysed by a task on core 0 as they come, in the gaps while a frame is drawn
 // and sent — not in update, where it cost ~1.5 ms a frame. update takes what was heard (audio_frame) under the lock.
 static SemaphoreHandle_t au_mx;
 static void audio_task(void *) {
   int16_t buf[256];
+  uint32_t heard = 0;
   for (;;) {
-    if (mic_ok) {
+    if (!mic_ok) heard = millis();
+    else {
       int got;
       while ((got = halo_mic_read(buf, 256)) > 0) {
         xSemaphoreTake(au_mx, portMAX_DELAY);
         audio_push(buf, got, millis());
         xSemaphoreGive(au_mx);
+        heard = millis();
+      }
+      if (millis() - heard > 1000) {  // (they went quiet: off, and on again in 2 s)
+        halo_logf("rave: no samples from the microphones for a second: starting them again\n");
+        halo_mic_end();
+        mic_at = millis() + 2000, mic_ok = false;
       }
     }
     vTaskDelay(pdMS_TO_TICKS(4));
@@ -90,7 +98,15 @@ static void audio_task(void *) {
 }
 static volatile int cmd_scene = -1, cmd_bg = -1;
 static volatile bool cmd_auto;
-static uint32_t pf_n, pf_audio, pf_step, pf_render, pf_top, pf_wait;
+static uint32_t pf_n;
+static uint64_t pf_audio, pf_step, pf_render, pf_top, pf_wait;  // (cycles: 32 bits last a minute)
+static volatile bool cmd_perf;
+static void perf() {
+  const float n = pf_n ? 240000.0f * pf_n : 1;
+  halo_logf("rave: %s: audio %.2f ms, step %.2f, render (both cores) %.2f (top half %.2f, then waiting for the bottom %.2f), over %lu frames\n",
+            SCENES[show_scene].name, pf_audio / n, pf_step / n, pf_render / n, pf_top / n, pf_wait / n, (unsigned long)pf_n);
+  pf_n = 0, pf_audio = pf_step = pf_render = pf_top = pf_wait = 0;
+}
 
 // "bench": each building block alone over every LED, on this core, between frames — cycles per LED
 static volatile bool cmd_bench;
@@ -132,15 +148,16 @@ static void bench() {
 
 static void update(float dt) {
   if (cmd_bench) cmd_bench = false, bench();
+  if (cmd_perf) cmd_perf = false, perf();
   const uint32_t c0 = esp_cpu_get_cycle_count();
   halo_finger_update();
-  if (halo_finger.tap || halo_boot_click()) show_go((show_scene + 1) % SCENE_N);
+  if (halo_finger.tap || halo_boot_click()) show_next();
   if (cmd_scene >= 0) show_go(cmd_scene), cmd_scene = -1;
   if (cmd_bg >= 0) bg_mode(cmd_bg), cmd_bg = -1;
   if (cmd_auto) show_auto = !show_auto, cmd_auto = false;
 
-  if (!mic_ok && millis() - mic_retry_at > 2000) {
-    mic_retry_at = millis();
+  if (!mic_ok && (int32_t)(millis() - mic_at) >= 0) {
+    mic_at = millis() + 2000;
     const int r = halo_mic_begin(22050);
     if (r > 0) {
       xSemaphoreTake(au_mx, portMAX_DELAY);
@@ -176,11 +193,9 @@ void setup() {
   cfg.name = "rave";
   cfg.brightness = 220;
   halo_begin(update, draw, cfg);
-  const int r = halo_mic_begin(22050);
-  mic_ok = r > 0, mic_retry_at = millis();
-  if (mic_ok) audio_init(r);
   halo_command("scene", [](const char *a) {
     const int s = show_find(a);
+    if (s < 0 && !isdigit((uint8_t)*a)) return halo_logf("rave: no scene \"%s\"\n", a);
     cmd_scene = s >= 0 ? s : constrain(atoi(a), 0, SCENE_N - 1);
   });
   halo_command("auto", [](const char *) { cmd_auto = true; });
@@ -192,14 +207,9 @@ void setup() {
               SCENES[show_scene].name, show_age, show_beats, show_auto ? "" : " [held]", BG_NAMES[BG.mode], A.E, A.BASS,
               A.MID, A.TREB, A.bpm, A.loud_s, A.loud_l, mic_ok ? "on" : "OFF");
   });
-  halo_command("perf", [](const char *) {
-    const float n = pf_n ? 240000.0f * pf_n : 1;
-    halo_logf("rave: %s: audio %.2f ms, step %.2f, render (both cores) %.2f (top half %.2f, then waiting for the bottom %.2f), over %lu frames\n",
-              SCENES[show_scene].name, pf_audio / n, pf_step / n, pf_render / n, pf_top / n, pf_wait / n, (unsigned long)pf_n);
-    pf_n = pf_audio = pf_step = pf_render = pf_top = pf_wait = 0;
-  });
+  halo_command("perf", [](const char *) { cmd_perf = true; });
   xTaskCreatePinnedToCore(audio_task, "rave_audio", 4096, nullptr, 3, nullptr, 0);
-  halo_logf("rave: mic %s, %d scenes\n", mic_ok ? "on" : "FAILED", SCENE_N);
+  halo_logf("rave: %d scenes\n", SCENE_N);
 }
 
 void loop() {

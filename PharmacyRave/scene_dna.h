@@ -32,6 +32,7 @@ static uint32_t dna_burst;  // slots that have burst during this unzip (a bit ea
 
 static int dna_spn;  // the next spark to (re)use: round the ring, the oldest first
 static void dna_spark(float x, float y, float vx, float vy, float life, uint8_t hue, uint8_t big) {
+  if (!dna_sp) return;  // (no memory: no sparks)
   dna_sp[dna_spn] = {x, y, vx, vy, 1, 1 / life, hue, big};
   dna_spn = (dna_spn + 1) % DNA_NP;
 }
@@ -53,7 +54,7 @@ static void dna_burst_slot(int n) {  // a rung bursts into sparks along its leng
 
 static void dna_enter() {
   if (!dna_sp) dna_sp = (DnaSpark *)rave_alloc(DNA_NP * sizeof(DnaSpark));
-  for (int n = 0; n < DNA_NP; n++) dna_sp[n].life = 0;
+  for (int n = 0; dna_sp && n < DNA_NP; n++) dna_sp[n].life = 0;
   dna_spin = 8, dna_zt = -1, dna_gap = 0, dna_punch = 0;
 }
 static void dna_step(float dt) {
@@ -80,7 +81,7 @@ static void dna_step(float dt) {
   // The rungs: the 15 slots well on the glass (1..15) over the 32 bands, the bass at the bottom (0 and 16, at the
   // glass's edge, repeat their neighbours); how far each is lit, its peak, its hue
   const float idle = rclamp01(1 - 3 * A.E);  // (quiet: a read head scans up the rungs)
-  dna_scan += dt * (0.6f + 1.5f * A.TREB);
+  dna_scan = rfrac(dna_scan + dt * (0.6f + 1.5f * A.TREB));
   for (int n = 0; n < DNA_NS; n++) {
     const int c = 15 - (n < 1 ? 1 : n > 15 ? 15 : n), b0 = c * NB / 15, b1 = (c + 1) * NB / 15;
     float l = 0;
@@ -126,7 +127,7 @@ static void dna_step(float dt) {
     }
   }
   const float drag = expf(-dt / 0.6f);
-  for (int n = 0; n < DNA_NP; n++) {
+  for (int n = 0; dna_sp && n < DNA_NP; n++) {
     DnaSpark &s = dna_sp[n];
     if (s.life <= 0) continue;
     s.x += s.vx * dt, s.y += s.vy * dt, s.vx *= drag, s.vy = s.vy * drag + 30 * dt, s.life -= s.fade * dt;
@@ -187,7 +188,7 @@ static void dna_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       put(v, h, k, bv, bh, fv, fh);
     }
   // The sparks: little plus signs (a pharmacy's), then dots
-  for (int s = 0; s < DNA_NP; s++) {
+  for (int s = 0; dna_sp && s < DNA_NP; s++) {
     const DnaSpark &p = dna_sp[s];
     if (p.life <= 0) continue;
     const int ci = rfloor(p.x + LMID), cj = rfloor(p.y + LMID);
