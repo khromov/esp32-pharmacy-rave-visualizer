@@ -46,12 +46,13 @@ static KfPair molecules_p;
 static float molecules_tg[64];  // per tag: brightness gain
 static uint8_t molecules_th[64];  // per tag: hue
 static float molecules_jit[MOLECULES_NMAX][2];  // each atom's own direction in a burst
-// The glow layer: discs around atoms in panel space (a hot atom's glow; in a burst, the flying atoms themselves)
-static float molecules_gx[MOLECULES_NMAX], molecules_gy[MOLECULES_NMAX], molecules_gr2[MOLECULES_NMAX];
-static float molecules_gir2[MOLECULES_NMAX], molecules_gI[MOLECULES_NMAX], molecules_ghard[MOLECULES_NMAX];
-static float molecules_gtx[MOLECULES_NMAX], molecules_gty[MOLECULES_NMAX], molecules_gti[MOLECULES_NMAX];  // its streak
+// The glow layer: discs around atoms in panel space (packed per atom for cache locality)
+struct MolGlow {
+  float x, y, r2, ir2, I, hard, tx, ty, ti;
+  uint8_t h;
+};
+static MolGlow molecules_g[MOLECULES_NMAX];
 static float molecules_build, molecules_shx, molecules_shy;  // a breakdown's wind-up (0..1), the shiver it brings
-static uint8_t molecules_gh[MOLECULES_NMAX];
 static uint32_t molecules_cell[MOLECULES_CELL * MOLECULES_CELL];
 static bool molecules_anyglow;  // (any atom in the glow layer this frame)
 static uint8_t molecules_lut[256];  // the keyframe's shading lifted (a gamma): the balls read as solid, lit spheres
@@ -73,8 +74,14 @@ static void molecules_burst(bool drop) {
     molecules_jit[a][0] = s * cosf(th), molecules_jit[a][1] = s * sinf(th);
   }
 }
-static void molecules_enter() {
+static bool molecules_lut_ok;
+static void molecules_init_tables() {
+  if (molecules_lut_ok) return;
   for (int x = 0; x < 256; x++) molecules_lut[x] = (uint8_t)(255 * powf(x / 255.0f, 0.7f) + 0.5f);
+  molecules_lut_ok = true;
+}
+static void molecules_enter() {
+  molecules_init_tables();
   molecules_st = 2, molecules_ex = 1, molecules_isdrop = false, molecules_beats = 0;  // (it arrives assembling)
   molecules_tgt = molecules_phi + 2 * RPI, molecules_om = 0, molecules_fb = 0, molecules_namet = 0.9f;
   molecules_lastdrop = 10, molecules_quiet = 0, molecules_build = 0;  // (a drop right away still counts)
@@ -131,10 +138,17 @@ static void molecules_step(float dt) {
   if (molecules_phi > 2 * RPI) molecules_phi -= 2 * RPI, molecules_tgt -= 2 * RPI;
   const MoleculesDef &M = MOLECULES_DEF[molecules_cur];
   const int N = M.kf->n;
-  molecules_p = kf_pair(*M.kf, molecules_phi * (N / (2 * RPI)));
-  {  // slow: step from frame to frame rather than cross-fading two (no double images while it rests)
+  // the keyframe fades out as the atoms fly apart and in as they arrive
+  molecules_kffade = molecules_st == 1 ? rclamp01(1 - molecules_ex * 3) : rclamp01(1 - molecules_ex * 2.2f);
+  if (molecules_kffade > 0.001f) {  // slow: step from frame to frame rather than cross-fading two (no double images while it rests)
+    const float frame = molecules_phi * (N / (2 * RPI));
+    const float f = frame - N * rfloor(frame / N);
+    const int a = (int)f % N, b = (a + 1) % N;
     const float fps = fabsf(molecules_om) * (N / (2 * RPI)), sharp = 1 + 2.0f * rclamp01(1 - fps / 8);
-    molecules_p.bl = rclamp01((molecules_p.bl - 0.5f) * sharp + 0.5f);
+    const float bl = rclamp01((f - (int)f - 0.5f) * sharp + 0.5f);
+    molecules_p = kf_pair_ab(*M.kf, a, b, bl);
+  } else {
+    molecules_p.mv = nullptr;
   }
 
   // ---- Where and how big: a punch on the kick, a slam on the drop, a slow roll ----
@@ -145,8 +159,6 @@ static void molecules_step(float dt) {
   molecules_kx = MOLECULES_KF_G * 0.5f - M.x0 + molecules_shx, molecules_ky = MOLECULES_KF_G * 0.5f - M.y0 + molecules_shy;
   molecules_split = W.split > 1.2f ? W.split * 2 : 0;  // (a sparse motif: only strong kicks' ghosts, further off)
   molecules_bgk = (0.72f + 0.2f * molecules_dropenv) * (1 - 0.45f * molecules_ex);  // (a burst: the atoms first)
-  // the keyframe fades out as the atoms fly apart and in as they arrive
-  molecules_kffade = molecules_st == 1 ? rclamp01(1 - molecules_ex * 3) : rclamp01(1 - molecules_ex * 2.2f);
 
   // ---- The atoms: each one's band → its brightness and hue; its place on the panel (for its glow, the burst) ----
   const float th = molecules_phi, ct = cosf(th), st = sinf(th), cti = cosf(MOLECULES_KF_TILT), sti = sinf(MOLECULES_KF_TILT);
@@ -190,10 +202,8 @@ static void molecules_step(float dt) {
       R = rr * molecules_zoom * (1.3f + 1.4f * heat), I = 200 * (heat - 0.25f) * (1 / 0.75f), hard = 0;
     }
     py += MOLECULES_CY;
-    molecules_gx[a] = px, molecules_gy[a] = py, molecules_gr2[a] = R * R, molecules_gir2[a] = 1 / (R * R + 1e-3f);
-    molecules_gI[a] = I, molecules_ghard[a] = hard, molecules_gh[a] = (uint8_t)hu;
     const float tl = tx * tx + ty * ty;
-    molecules_gtx[a] = tx, molecules_gty[a] = ty, molecules_gti[a] = tl > 0.01f ? 1 / tl : 0;
+    molecules_g[a] = {px, py, R * R, 1 / (R * R + 1e-3f), I, hard, tx, ty, tl > 0.01f ? 1 / tl : 0, (uint8_t)hu};
     if (I < 8) continue;
     molecules_anyglow = true;
     const int c0 = rfloor((rmin(px, px + tx) - R + 40) * 0.125f), c1 = rfloor((rmax(px, px + tx) + R + 40) * 0.125f);
@@ -207,49 +217,78 @@ static void molecules_step(float dt) {
 }
 
 static void molecules_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   const KfPair &p = molecules_p;
   const float cr = molecules_cr * molecules_iz, sr = molecules_sr * molecules_iz, kx = molecules_kx, ky = molecules_ky;
   const float split = molecules_split, bgk = molecules_bgk, swr = molecules_swr, swa = molecules_swa;
+  const float scr = split * cr, ssr = split * sr;
+  const bool do_kf = molecules_kffade > 0.001f && p.mv != nullptr;
+  const bool do_split = do_kf && split > 0.0f, anyglow = molecules_anyglow, burst = molecules_ex > 0.001f, do_sw = swa > 0.02f;
   const int swh = (int)(molecules_t * 40);
   for (int j = j0; j <= j1; j++) {
     const bool tick = j >= MOLECULES_TY - 1 && j <= MOLECULES_TY + 7;
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID;
       float bv, su, sw;
-      int bh, mv, mt;
+      int bh;
       bg_at(k, i, j, bv, bh);
       warp_uv(k, j, u, w, su, sw);
-      const float my = sw - MOLECULES_CY, X = kx + su * cr + my * sr, Y = ky - su * sr + my * cr;
-      kf_at(p, X, Y, mv, mt);
-      float fv = molecules_lut[mv] * molecules_tg[mt];
-      int fh = molecules_th[mt];
-      if (mv < 40 && split > 0) {  // the kick's ghosts, in other hues
-        int a, t;
-        kf_at(p, X - split * cr, Y + split * sr, a, t);
-        if (a > 30) fv = molecules_lut[a] * 0.42f * molecules_tg[t], fh = molecules_th[t] - 70;
-        else {
-          kf_at(p, X + split * cr, Y - split * sr, a, t);
-          if (a > 30) fv = molecules_lut[a] * 0.42f * molecules_tg[t], fh = molecules_th[t] + 70;
+      float fv = 0.0f;
+      int fh = 0;
+      if (do_kf) {
+        int mv, mt;
+        const float my = sw - MOLECULES_CY, X = kx + su * cr + my * sr, Y = ky - su * sr + my * cr;
+        kf_at(p, X, Y, mv, mt);
+        if (mv) fv = molecules_lut[mv] * molecules_tg[mt], fh = molecules_th[mt];
+        if (do_split && mv < 40) {  // the kick's ghosts, in other hues
+          int a, t;
+          kf_at(p, X - scr, Y + ssr, a, t);
+          if (a > 30) fv = molecules_lut[a] * 0.42f * molecules_tg[t], fh = molecules_th[t] - 70;
+          else {
+            kf_at(p, X + scr, Y - ssr, a, t);
+            if (a > 30) fv = molecules_lut[a] * 0.42f * molecules_tg[t], fh = molecules_th[t] + 70;
+          }
         }
       }
       // the glow layer: hot atoms' glows; in a burst, the flying atoms
-      const int ci = (int)(su + 40) >> 3, cj = (int)(sw + 40) >> 3;
-      if (molecules_anyglow && (unsigned)ci < MOLECULES_CELL && (unsigned)cj < MOLECULES_CELL) {
-        uint32_t m = molecules_cell[cj * MOLECULES_CELL + ci];
-        while (m) {
-          const int a = __builtin_ctz(m);
-          m &= m - 1;
-          const float dx = su - molecules_gx[a], dy = sw - molecules_gy[a];
-          const float t = rclamp01((dx * molecules_gtx[a] + dy * molecules_gty[a]) * molecules_gti[a]);  // (its streak)
-          const float ex = dx - molecules_gtx[a] * t, ey = dy - molecules_gty[a] * t, d2 = ex * ex + ey * ey;
-          if (d2 >= molecules_gr2[a]) continue;
-          const float q = 1 - d2 * molecules_gir2[a];  // (hard 0: a soft glow; more: a solid disc, its edge soft)
-          const float g = molecules_gI[a] * (molecules_ghard[a] > 0 ? rmin(1, q * molecules_ghard[a]) : q * q) * (1 - 0.8f * t);
-          if (g > fv) fv = g, fh = molecules_gh[a];
+      if (anyglow) {
+        const int ci = (int)(su + 40.0f) >> 3, cj = (int)(sw + 40.0f) >> 3;
+        if ((unsigned)ci < MOLECULES_CELL && (unsigned)cj < MOLECULES_CELL) {
+          uint32_t m = molecules_cell[cj * MOLECULES_CELL + ci];
+          if (!burst) {
+            while (m) {
+              const int a = __builtin_ctz(m);
+              m &= m - 1;
+              const MolGlow &mg = molecules_g[a];
+              const float dx = su - mg.x, dy = sw - mg.y, d2 = dx * dx + dy * dy;
+              if (d2 >= mg.r2) continue;
+              const float q = 1.0f - d2 * mg.ir2;
+              const float g = mg.I * q * q;
+              if (g > fv) fv = g, fh = mg.h;
+            }
+          } else {
+            while (m) {
+              const int a = __builtin_ctz(m);
+              m &= m - 1;
+              const MolGlow &mg = molecules_g[a];
+              const float dx = su - mg.x, dy = sw - mg.y;
+              const float t = rclamp01((dx * mg.tx + dy * mg.ty) * mg.ti);  // (its streak)
+              const float ex = dx - mg.tx * t, ey = dy - mg.ty * t, d2 = ex * ex + ey * ey;
+              if (d2 >= mg.r2) continue;
+              const float q = 1.0f - d2 * mg.ir2;  // (hard 0: a soft glow; more: a solid disc, its edge soft)
+              const float g = mg.I * (mg.hard > 0 ? rmin(1, q * mg.hard) : q * q) * (1 - 0.8f * t);
+              if (g > fv) fv = g, fh = mg.h;
+            }
+          }
         }
       }
-      if (swa > 0.02f) {  // the burst's shock wave
+      if (do_sw) {  // the burst's shock wave
         const float d = L_r[k] - swr, e = d < 0 ? -d : d;
         if (e < 2.5f) {
           const float g = (1 - e * 0.4f) * 255 * swa;

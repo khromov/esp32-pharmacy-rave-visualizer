@@ -43,6 +43,7 @@ struct MarqueeLine {
   float x0, sx, isx, yc, wk; // its left edge (LEDs from the middle), the x-scale and 1 / it, its vertical middle,
                              // how much the wave moves it
   float yo[NCH], isy[NCH];   // each character's lift (LEDs, up −) and 1 / its y-scale (with a flip: may be negative)
+  float cy[NC];              // precomputed per-column vertical center (yc + yo[ch] + wk * mq_coly[ci])
   uint8_t hu[NCH], br[NCH];  // its hue and brightness
 };
 static MarqueeLine<MQ_NC, MQ_NCH> mq_main;
@@ -82,14 +83,22 @@ static float mq_coly[LG + 1];  // each screen column's drop: the bass's wave, th
 // The line at (x, y) (LEDs from the middle): its brightness (0 — nothing there) and hue. Each font column moves as a
 // block (the wave and the fall at its middle), so the letters stay crisp blocks of LEDs however they wave
 template <class L>
+static inline void marquee_prep_cy(L &l) {
+  for (int c = 0; c < l.n; c++) {
+    if (!l.mask[c]) continue;
+    const int q = l.ch[c], ci = rfloor(l.x0 + (c + 0.5f) * l.sx + LMID);
+    l.cy[c] = l.yc + l.yo[q] + l.wk * mq_coly[(unsigned)ci <= LG ? ci : LG];
+  }
+}
+template <class L>
 static inline float marquee_at(const L &l, float x, float y, int &hu) {
   const float fx = (x - l.x0) * l.isx;
   const int c = rfloor(fx);
   if ((unsigned)c >= (unsigned)l.n) return 0;
   const uint32_t m = l.mask[c];
   if (!m) return 0;
-  const int q = l.ch[c], ci = rfloor(l.x0 + (c + 0.5f) * l.sx + LMID);
-  const float fy = (y - l.yc - l.yo[q] - l.wk * mq_coly[(unsigned)ci <= LG ? ci : LG]) * l.isy[q] + l.H * 0.5f;
+  const int q = l.ch[c];
+  const float fy = (y - l.cy[c]) * l.isy[q] + l.H * 0.5f;
   const int r = rfloor(fy);
   if ((unsigned)r >= (unsigned)l.H || !(m >> r & 1)) return 0;
   hu = l.hu[q];
@@ -106,18 +115,22 @@ static float mq_glitch;  // the beats' glitch slices, healing twice as fast as r
 // Not its smooth sway of the rows — that shreds 3-LED strokes; the text waves by whole font columns instead (mq_coly)
 static inline void marquee_warp(int k, int j, float u, float w, float &su, float &sw) {
   float x = u + W.slice[j] * mq_glitch, y = w;
-  const float q = L_r[k] * (1 / LRAD);
-  if (W.bulge > 0.01f) {
-    const float f = 1 - 0.5f * W.bulge * rmax(0, 1 - q * q);
-    x *= f, y *= f;
-  }
-  if (W.twist > 0.01f) {
-    const float th = 0.25f * W.twist * rmax(0, 1 - q) * RPI, c = rcos(th), s = rsin(th), nx = x * c - y * s;
-    y = x * s + y * c, x = nx;
-  }
-  if (W.scatter > 0.05f) {
-    const float sc = W.scatter * (0.1f + 0.3f * W.drop_env) * (1.0f / 128);
-    x += (L_n[k] - 128) * sc, y += (L_n2[k] - 128) * sc;
+  const uint8_t fl = W.flags;
+  if (fl) {
+    const float q = L_r[k] * (1.0f / LRAD);
+    if (fl & 1) {
+      const float f = 1.0f - 0.5f * W.bulge * (1.0f - q * q);
+      x *= f, y *= f;
+    }
+    if (fl & 2) {
+      const int idx = (int)(W.twist * 128.0f * (1.0f - q)) & 1023;
+      const float s = SIN_T[idx], c = SIN_T[idx + 256], nx = x * c - y * s;
+      y = x * s + y * c, x = nx;
+    }
+    if (fl & 4) {
+      const float sc = W.sc_k * (0.1f + 0.3f * W.drop_env);
+      x += (L_n[k] - 128) * sc, y += (L_n2[k] - 128) * sc;
+    }
   }
   su = x, sw = y;
 }
@@ -373,9 +386,17 @@ static void marquee_step(float dt) {
   }
   if (mq_kind == MQ_SCROLL || mq_kind == MQ_SLAM) mq_l0 = mq_l1 = mq_u0 = mq_u1 = 99;
   if (mq_ex >= 0) mq_l1 += 99, mq_u1 += 99;  // (falling)
+  marquee_prep_cy(mq_main);
+  if (mq_lab.n) marquee_prep_cy(mq_lab);
+  if (mq_unit.n) marquee_prep_cy(mq_unit);
 }
 
 static void marquee_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   const float split = W.split, ch = mq_chase;
   const bool ghosts = split > 1.1f;  // (the hit itself: K over ~0.4)
   const int chi = rfloor(ch);
@@ -387,6 +408,7 @@ static void marquee_render(uint8_t *v, uint8_t *h, int j0, int j1) {
     const bool bulbs = mq_frame == 1 && (fabsf(w - mq_b0) < 0.6f || fabsf(w - mq_b1) < 0.6f);
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID;
       float bv, su, sw;
       int bh, fh = 0;
@@ -403,8 +425,8 @@ static void marquee_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       if (fv == 0 && unit) fv = marquee_at(mq_unit, u, w, fh);
       if (fv == 0) {
         if (bulbs) {  // marquee bulbs chasing along the sign's edges
-          const int b = i + 99 + (w < 0 ? chi : -chi);
-          fv = (b % 3 + 3) % 3 == 0 ? 120 + 135 * A.K : 22, fh = (b / 3 & 1) * 128 + (int)mq_hb;
+          const unsigned b = (unsigned)(i + 99 + (w < 0 ? chi : -chi));
+          fv = (b % 3u) == 0 ? 120 + 135 * A.K : 22, fh = ((b / 3u) & 1u) * 128 + (int)mq_hb;
         } else if (L_r[k] > 30.4f) {
           if (mq_frame == 2) {
             const int b = L_a[k] + chi * 4;

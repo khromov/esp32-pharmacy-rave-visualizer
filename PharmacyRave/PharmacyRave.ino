@@ -17,53 +17,142 @@
 #define LOFF 2  // the first cell's left / top pixel: (466 − 66·7) / 2
 static uint16_t col[LN][3];  // each LED's color at its dot's three levels (dim edge, edge, middle), display order
 static uint16_t OFF_C[3];    // a dark LED: a faint grey dot
-static const uint8_t SPR[5][5] = {{0, 1, 2, 1, 0}, {1, 3, 3, 3, 1}, {2, 3, 3, 3, 2}, {1, 3, 3, 3, 1}, {0, 1, 2, 1, 0}};
+static DRAM_ATTR const uint8_t SPR[5][5] = {{0, 1, 2, 1, 0}, {1, 3, 3, 3, 1}, {2, 3, 3, 3, 2}, {1, 3, 3, 3, 1}, {0, 1, 2, 1, 0}};
+static DRAM_ATTR uint32_t lut_r01[256], lut_g01[256], lut_b01[256];
+static DRAM_ATTR uint16_t lut_r2[256], lut_g2[256], lut_b2[256];
+static DRAM_ATTR uint8_t hpal4[256][4];  // 4-byte aligned copy of hpal for single-cycle indexing
 
-static void compose_rows(int j0, int j1) {  // val/hue → the dots' colors
-  const int gh = (int)ghue & 255, fl = (int)(flash * 256);
-  for (int j = j0; j <= j1; j++)
-    for (int i = row_i0[j]; i <= row_i1[j]; i++) {
-      const int k = j * LG + i, v = val[k];
-      uint16_t *c = col[k];
-      if (v < 8) {
-        c[0] = OFF_C[0], c[1] = OFF_C[1], c[2] = OFF_C[2];
-        continue;
-      }
-      int r, g, b;
-      rave_rgb(v, hue[k], gh, fl, r, g, b);
-      c[2] = halo_565((uint32_t)r << 16 | g << 8 | b);
-      c[1] = halo_565((uint32_t)(r * 150 >> 8) << 16 | (g * 150 >> 8) << 8 | (b * 150 >> 8));
-      c[0] = halo_565((uint32_t)(r * 60 >> 8) << 16 | (g * 60 >> 8) << 8 | (b * 60 >> 8));
-    }
+static void compose_init() {
+  for (int x = 0; x < 256; x++) {
+    const uint32_t x1 = (uint32_t)(x * 150 >> 8), x0 = (uint32_t)(x * 60 >> 8);
+    lut_r2[x] = halo_565((uint32_t)x << 16);
+    lut_g2[x] = halo_565((uint32_t)x << 8);
+    lut_b2[x] = halo_565((uint32_t)x);
+    lut_r01[x] = (uint32_t)halo_565(x0 << 16) | ((uint32_t)halo_565(x1 << 16) << 16);
+    lut_g01[x] = (uint32_t)halo_565(x0 << 8) | ((uint32_t)halo_565(x1 << 8) << 16);
+    lut_b01[x] = (uint32_t)halo_565(x0) | ((uint32_t)halo_565(x1) << 16);
+    hpal4[x][0] = hpal[x][0], hpal4[x][1] = hpal[x][1], hpal4[x][2] = hpal[x][2], hpal4[x][3] = 0;
+  }
 }
 
-static void HALO_HOT draw() {
-  for (int y = hb.y; y < hb.y + hb.rows; y++) {
-    const int cy = y - LOFF;
-    if (cy < 0) continue;
-    const int j = cy / LP, sr = cy - j * LP - 1;
-    if (j >= LG || (unsigned)sr > 4 || row_i0[j] > row_i1[j]) continue;
-    const uint8_t *spr = SPR[sr];
-    uint16_t *row = halo_row(y);
-    const int ia = max<int>(row_i0[j], (hb.x0 - LOFF - 5) / LP), ib = min<int>(row_i1[j], (hb.x1 - LOFF - 1) / LP);
-    for (int i = ia; i <= ib; i++) {
-      const uint16_t *c = col[j * LG + i];
-      const int x = LOFF + i * LP + 1;
-      for (int q = 0; q < 5; q++) {
-        const int l = spr[q], xx = x + q;
-        if (l && xx >= hb.x0 && xx <= hb.x1) row[xx] = c[l - 1];
+static void HALO_HOT compose_rows(int j0, int j1) {  // val/hue → the dots' colors
+  const int gh = (int)ghue & 255, fl = (int)(flash * 256);
+  const uint16_t off0 = OFF_C[0], off1 = OFF_C[1], off2 = OFF_C[2];
+  if (!fl) {
+    for (int j = j0; j <= j1; j++) {
+      const int i0 = row_i0[j], i1 = row_i1[j];
+      const int base = j * LG;
+      const uint8_t *vp = val + base + i0, *hp = hue + base + i0;
+      uint16_t *c = col[base + i0];
+      for (int i = i0; i <= i1; i++, vp++, hp++, c += 3) {
+        const int v = *vp;
+        if (v < 8) {
+          c[0] = off0, c[1] = off1, c[2] = off2;
+          continue;
+        }
+        const uint8_t *p = hpal4[(*hp + gh) & 255];
+        const int r = p[0] * v >> 8, g = p[1] * v >> 8, b = p[2] * v >> 8;
+        const uint32_t c01 = lut_r01[r] | lut_g01[g] | lut_b01[b];
+        c[0] = (uint16_t)c01, c[1] = (uint16_t)(c01 >> 16), c[2] = lut_r2[r] | lut_g2[g] | lut_b2[b];
+      }
+    }
+  } else {
+    for (int j = j0; j <= j1; j++) {
+      const int i0 = row_i0[j], i1 = row_i1[j];
+      const int base = j * LG;
+      const uint8_t *vp = val + base + i0, *hp = hue + base + i0;
+      uint16_t *c = col[base + i0];
+      for (int i = i0; i <= i1; i++, vp++, hp++, c += 3) {
+        const int v = *vp;
+        if (v < 8) {
+          c[0] = off0, c[1] = off1, c[2] = off2;
+          continue;
+        }
+        const uint8_t *p = hpal4[(*hp + gh) & 255];
+        int r = p[0] * v >> 8, g = p[1] * v >> 8, b = p[2] * v >> 8;
+        r += (v - r) * fl >> 8, g += (v - g) * fl >> 8, b += (v - b) * fl >> 8;
+        const uint32_t c01 = lut_r01[r] | lut_g01[g] | lut_b01[b];
+        c[0] = (uint16_t)c01, c[1] = (uint16_t)(c01 >> 16), c[2] = lut_r2[r] | lut_g2[g] | lut_b2[b];
       }
     }
   }
 }
 
-// ---------- The second core renders the bottom half while the first does the top (update runs between frames, when
-// the helper on core 0 has nothing to draw) ----------
-static SemaphoreHandle_t w_go, w_done;
+static void HALO_HOT draw() {
+  const int y_end = hb.y + hb.rows;
+  int y = hb.y < LOFF ? LOFF : hb.y;
+  if (y >= y_end) return;
+  const int x0 = hb.x0, x1 = hb.x1;
+  const int ia_x = x0 >= 8 ? (x0 - 1) / LP : 0;
+  const int ib_x = x1 >= 3 ? (x1 - 3) / LP : -1;
+  if (ia_x > ib_x) return;
+  const int ia_in_x = (x0 + 3) / LP;
+  const int ib_in_x = x1 >= 7 ? x1 / LP - 1 : -1;
+  const int cy0 = y - LOFF;
+  int j = cy0 / LP, rem = cy0 - j * LP;
+  uint16_t *row = halo_row(y);
+  const int stride = hb.w;
+  for (; y < y_end && j < LG; y++, row += stride) {
+    const int sr = rem - 1;
+    if (++rem == LP) rem = 0, j++;
+    if ((unsigned)sr > 4) continue;
+    const int rj = rem == 0 ? j - 1 : j;
+    const int ia = ia_x > row_i0[rj] ? ia_x : row_i0[rj];
+    const int ib = ib_x < row_i1[rj] ? ib_x : row_i1[rj];
+    if (ia > ib) continue;
+    const int ia_in = ia > ia_in_x ? ia : ia_in_x;
+    const int ib_in = ib < ib_in_x ? ib : ib_in_x;
+    const uint16_t *col_row = col[rj * LG];
+    auto draw_clipped = [&](int i) {
+      const uint16_t *c = col_row + i * 3;
+      const int x = (LOFF + 1) + i * LP;
+      const uint8_t *spr = SPR[sr];
+      for (int q = 0; q < 5; q++) {
+        const int l = spr[q], xx = x + q;
+        if (l && xx >= x0 && xx <= x1) row[xx] = c[l - 1];
+      }
+    };
+    if (ia_in > ib_in) {
+      for (int i = ia; i <= ib; i++) draw_clipped(i);
+    } else {
+      if (ia < ia_in) draw_clipped(ia);
+      uint16_t *p = row + (LOFF + 1) + ia_in * LP;
+      const uint16_t *c = col_row + ia_in * 3;
+      const int n = ib_in - ia_in + 1;
+      if (sr == 0 || sr == 4) {
+        for (int k = 0; k < n; k++, p += LP, c += 3) {
+          const uint16_t c0 = c[0], c1 = c[1];
+          p[1] = c0, p[2] = c1, p[3] = c0;
+        }
+      } else if (sr == 2) {
+        for (int k = 0; k < n; k++, p += LP, c += 3) {
+          const uint16_t c1 = c[1], c2 = c[2];
+          p[0] = c1, p[1] = c2, p[2] = c2, p[3] = c2, p[4] = c1;
+        }
+      } else {
+        for (int k = 0; k < n; k++, p += LP, c += 3) {
+          const uint16_t c0 = c[0], c2 = c[2];
+          p[0] = c0, p[1] = c2, p[2] = c2, p[3] = c2, p[4] = c0;
+        }
+      }
+      if (ib > ib_in) draw_clipped(ib);
+    }
+  }
+}
+
+// ---------- Core 0 overlaps bg_fill() with Core 1's scene step(), then both cores render & compose their halves ----------
+static SemaphoreHandle_t w_bg_go, w_bg_top, w_rnd_go, w_done;
+static volatile bool w_do_bg;
 static void render_worker(void *) {
   for (;;) {
-    xSemaphoreTake(w_go, portMAX_DELAY);
-    show_render(LG / 2, LG - 1);
+    xSemaphoreTake(w_bg_go, portMAX_DELAY);
+    if (w_do_bg) {
+      bg_fill(0, LG / 2 - 1);
+      xSemaphoreGive(w_bg_top);
+      bg_fill(LG / 2, LG - 1);
+    }
+    xSemaphoreTake(w_rnd_go, portMAX_DELAY);
+    show_render(LG / 2, LG - 1, false);
     compose_rows(LG / 2, LG - 1);
     xSemaphoreGive(w_done);
   }
@@ -74,6 +163,22 @@ static volatile uint32_t mic_at;  // when to start the microphones (update does 
 // The microphones' samples are read and analysed by a task on core 0 as they come, in the gaps while a frame is drawn
 // and sent — not in update, where it cost ~1.5 ms a frame. update takes what was heard (audio_frame) under the lock.
 static SemaphoreHandle_t au_mx;
+#ifdef RAVE_BENCH  // (build.sh --bench) the test track from flash in place of what the microphones hear: silent, the same each time.
+// "benchgo NAME" — that scene, held, "benchgo show" — the whole show: from the track's start, the random numbers too
+extern "C" {
+extern const int16_t bench_pcm[];
+extern const uint8_t bench_pcm_end[];
+}
+asm(".section .rodata.bench_pcm,\"a\"\n"
+    ".balign 4\n"
+    "bench_pcm:\n"
+    ".incbin \"bench_track.raw\"\n"
+    "bench_pcm_end:\n"
+    ".previous\n");
+static uint32_t bench_pos;
+static volatile int cmd_benchgo = -1;
+static uint32_t bench_len() { return (uint32_t)(bench_pcm_end - (const uint8_t *)bench_pcm) / 2; }
+#endif
 static void audio_task(void *) {
   int16_t buf[256];
   uint32_t heard = 0;
@@ -83,6 +188,13 @@ static void audio_task(void *) {
       int got;
       while ((got = halo_mic_read(buf, 256)) > 0) {
         xSemaphoreTake(au_mx, portMAX_DELAY);
+#ifdef RAVE_BENCH
+        const uint32_t blen = bench_len();
+        for (int i = 0; i < got; i++) {
+          buf[i] = bench_pcm[bench_pos];
+          if (++bench_pos >= blen) bench_pos = 0;
+        }
+#endif
         audio_push(buf, got, millis());
         xSemaphoreGive(au_mx);
         heard = millis();
@@ -93,7 +205,7 @@ static void audio_task(void *) {
         mic_at = millis() + 2000, mic_ok = false;
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(4));
+    vTaskDelay(pdMS_TO_TICKS(8));
   }
 }
 static volatile int cmd_scene = -1, cmd_bg = -1;
@@ -122,21 +234,29 @@ static void bench() {
     return (esp_cpu_get_cycle_count() - c) / (float)n;
   };
   const float loop = each([&](int k, int, int) { sink += k; });
-  const float bg = each([&](int k, int i, int j) { float v; int h; bg_at(k, i, j, v, h); sink += v; });
+  c = esp_cpu_get_cycle_count();
+  bg_fill(0, LG - 1);
+  const float bg = (esp_cpu_get_cycle_count() - c) / (float)n;
   const float wp = each([&](int k, int i, int j) { float a, b; warp_uv(k, j, i + 0.5f - LMID, j + 0.5f - LMID, a, b); sink += a; });
-#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_CROSS  // (the cross's keyframes: only in a build that has the cross)
-  const KfPair p = kf_pair(KF_CROSS, 7.3f);
-  const float kf = each([&](int k, int i, int j) { int v, t; kf_at(p, i + 0.5f, j + 0.5f, v, t); sink += v; });
-  const float mo = each([&](int k, int i, int j) { int v, t, a, b, g; motif_at(p, 0.9f, k, j, i + 0.5f - LMID, j + 0.5f - LMID, v, t, a, b, g); sink += v; });
-#else
-  const float kf = 0, mo = 0;
-#endif
   c = esp_cpu_get_cycle_count();
   compose_rows(0, LG - 1);
   const float co = (esp_cpu_get_cycle_count() - c) / (float)n;
+  const int saved_cut = show_cut;
+  show_cut = -1;
   c = esp_cpu_get_cycle_count();
-  SCENES[show_scene].render(sva, sha, 0, LG - 1);
+  SCENES[show_scene].render(svb, shb, 0, LG - 1);
   const float sc = (esp_cpu_get_cycle_count() - c) / (float)n;
+  show_cut = saved_cut;
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_CROSS  // (the cross's keyframes: only in a build that has the cross)
+  const int saved_kf = kf_pool_used;
+  kf_pool_reset();
+  const KfPair p = kf_pair(KF_CROSS, 7.3f);
+  const float kf = each([&](int k, int i, int j) { int v, t; kf_at(p, i + 0.5f, j + 0.5f, v, t); sink += v; });
+  const float mo = each([&](int k, int i, int j) { int v, t, a, b, g; motif_at(p, 0.9f, k, j, i + 0.5f - LMID, j + 0.5f - LMID, v, t, a, b, g); sink += v; });
+  kf_pool_used = saved_kf;
+#else
+  const float kf = 0, mo = 0;
+#endif
   xSemaphoreTake(au_mx, portMAX_DELAY);
   c = esp_cpu_get_cycle_count();
   analyze(millis());
@@ -149,6 +269,59 @@ static void bench() {
 static void update(float dt) {
   if (cmd_bench) cmd_bench = false, bench();
   if (cmd_perf) cmd_perf = false, perf();
+#ifdef RAVE_BENCH
+  if (cmd_benchgo >= 0) {
+    const int tgt = cmd_benchgo;
+    cmd_benchgo = -1;
+    const uint32_t now = millis();
+    xSemaphoreTake(au_mx, portMAX_DELAY);
+    bench_pos = 0;
+    memset(au_hist, 0, sizeof au_hist);
+    au_at = au_fresh = au_runs = 0;
+    memset(au_tgt, 0, sizeof au_tgt);
+    memset(au_prev, 0, sizeof au_prev);
+    au_tgt_new = false;
+    au_top = TOP_MIN;
+    fl_mean = fl_var = 0;
+    last_beat_ms = 0;
+    au_beat = au_drop = false;
+    au_str = 0;
+    au_bpm = 0;
+    au_loud_s = au_loud_l = -90;
+    au_warm = false;
+    au_warm_ms = now;
+    au_drop_ms = now - 10000;
+    au_heard_ms = now;
+    memset(ioi, 0, sizeof ioi);
+    memset(bt, 0, sizeof bt);
+    bt_n = 0;
+    memset(&A, 0, sizeof A);
+    A.loud_s = A.loud_l = -90;
+    xSemaphoreGive(au_mx);
+    rng_s = 0x12345678;
+    memset(&BG, 0, sizeof BG);
+    bg_has_spk = false;
+    memset(&W, 0, sizeof W);
+    ghue = 0;
+    flash = 0;
+    show_to = -1;
+    show_want = -1;
+    show_trans = 0;
+    show_age = 0;
+    show_beats = 0;
+    if (tgt >= SCENE_N) {
+      show_scene = 0;
+      show_auto = true;
+    } else {
+      show_scene = tgt;
+      show_auto = false;
+    }
+    SCENES[show_scene].enter();
+    show_entered = true;
+    pf_n = 0, pf_audio = pf_step = pf_render = pf_top = pf_wait = 0;
+    halo_logf("benchgo: %s started\n", tgt >= SCENE_N ? "show" : SCENES[show_scene].name);
+  }
+#endif
   const uint32_t c0 = esp_cpu_get_cycle_count();
   halo_finger_update();
   if (halo_finger.tap || halo_boot_click()) show_next();
@@ -166,14 +339,17 @@ static void update(float dt) {
       mic_ok = true;
     }
   }
-  xSemaphoreTake(au_mx, portMAX_DELAY);
   audio_frame(dt, millis());
-  xSemaphoreGive(au_mx);
   const uint32_t c1 = esp_cpu_get_cycle_count();
-  show_step(dt);
+  show_step_bg(dt);
+  const bool need_bg = show_need_bg();
+  w_do_bg = need_bg;
+  xSemaphoreGive(w_bg_go);
+  show_step_scenes(dt);
   const uint32_t c2 = esp_cpu_get_cycle_count();
-  xSemaphoreGive(w_go);
-  show_render(0, LG / 2 - 1);
+  xSemaphoreGive(w_rnd_go);
+  if (need_bg) xSemaphoreTake(w_bg_top, portMAX_DELAY);
+  show_render(0, LG / 2 - 1, false);
   compose_rows(0, LG / 2 - 1);
   const uint32_t c3 = esp_cpu_get_cycle_count();
   xSemaphoreTake(w_done, portMAX_DELAY);
@@ -184,11 +360,38 @@ static void update(float dt) {
 
 void setup() {
   rave_init();
+  compose_init();
+  // Pre-build constant scene tables and keyframe bboxes once at boot so first entry/dissolve never spikes update()
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_CROSS
+  kf_precache(KF_CROSS);
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_DNA
+  kf_precache(KF_DNA), kf_precache(KF_DNA_S0), kf_precache(KF_DNA_S1);
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_CADUCEUS
+  kf_precache(KF_CAD);
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_HEART
+  heart_init_tables();
+  kf_precache(KF_HEART);
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_MOLECULES
+  molecules_init_tables();
+  kf_precache(MOLECULES_KF_SERO), kf_precache(MOLECULES_KF_DOPA);
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_KALEIDO
+  kaleido_init_tables();
+#endif
+#if !defined(RAVE_SOLO) || RAVE_SOLO == RAVE_ID_XRAY
+  xray_init_tables();
+#endif
   audio_init(22050);
   rave_logf = halo_logf;
   OFF_C[0] = 0, OFF_C[1] = halo_565(0x0A0A0A), OFF_C[2] = halo_565(0x161616);
-  w_go = xSemaphoreCreateBinary(), w_done = xSemaphoreCreateBinary(), au_mx = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(render_worker, "rave_render", 6144, nullptr, 4, nullptr, 0);
+  w_bg_go = xSemaphoreCreateBinary(), w_bg_top = xSemaphoreCreateBinary();
+  w_rnd_go = xSemaphoreCreateBinary(), w_done = xSemaphoreCreateBinary();
+  au_mx = xSemaphoreCreateMutex(), au_snap_mx = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(render_worker, "rave_render", 4096, nullptr, 6, nullptr, 0);
   HaloConfig cfg;
   cfg.name = "rave";
   cfg.brightness = 220;
@@ -208,6 +411,14 @@ void setup() {
               A.MID, A.TREB, A.bpm, A.loud_s, A.loud_l, mic_ok ? "on" : "OFF");
   });
   halo_command("perf", [](const char *) { cmd_perf = true; });
+#ifdef RAVE_BENCH
+  halo_command("benchgo", [](const char *a) {
+    if (!strcmp(a, "show")) { cmd_benchgo = SCENE_N; return; }
+    const int s = show_find(a);
+    if (s < 0 && !isdigit((uint8_t)*a)) return halo_logf("benchgo: no scene \"%s\"\n", a);
+    cmd_benchgo = s >= 0 ? s : constrain(atoi(a), 0, SCENE_N - 1);
+  });
+#endif
   xTaskCreatePinnedToCore(audio_task, "rave_audio", 4096, nullptr, 3, nullptr, 0);
   halo_logf("rave: %d scenes\n", SCENE_N);
 }

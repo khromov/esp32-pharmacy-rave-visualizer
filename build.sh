@@ -1,17 +1,20 @@
 #!/bin/bash
-# build.sh [PORT] [--solo SCENE] — build PharmacyRave for the Waveshare ESP32-S3-Touch-AMOLED-1.43C; with a PORT, flash
-# it over USB too. Needs arduino-cli with the ESP32 core 3.3.11, and the PopkaStudio submodule (its lib/Halo and the
-# board's partition table).
+# build.sh [PORT] [--solo SCENE] [--bench] — build PharmacyRave for the Waveshare ESP32-S3-Touch-AMOLED-1.43C; with a
+# PORT, flash it over USB too. Needs arduino-cli with the ESP32 core 3.3.11, and the PopkaStudio submodule (its lib/Halo
+# and the board's partition table).
 #   ./build.sh                        build only
 #   ./build.sh /dev/cu.usbmodem101    build and flash
 #   ./build.sh --solo dna             that scene alone — a quick compile check, never flashed (own build folder)
+#   ./build.sh --bench                it plays a test track from flash instead of listening (silent measurements: SCENES.md);
+#                                     needs python3 with numpy and Pillow (or PYTHON=…)
 set -eo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SK="$ROOT/PharmacyRave"; POPKA="$ROOT/PopkaStudio"
-PORT=""; SOLO=""
+PORT=""; SOLO=""; BENCH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --solo) SOLO="${2:?--solo: which scene}"; shift ;;
+    --bench) BENCH=1 ;;
     -*) echo "unknown option $1"; exit 1 ;;
     *) PORT="$1" ;;
   esac
@@ -20,13 +23,18 @@ done
 command -v arduino-cli > /dev/null || { echo "arduino-cli is missing: https://arduino.github.io/arduino-cli/latest/installation/"; exit 1; }
 [ -d "$POPKA/lib/Halo" ] || { echo "PopkaStudio is missing: git submodule update --init"; exit 1; }
 FLAGS="-DHALO_BOARD_AMOLED143C"
+if [ -n "$BENCH" ]; then
+  mkdir -p "$ROOT/build/rave"
+  "${PYTHON:-python3}" "$ROOT/tools/rave_sim.py" --make-bench "$ROOT/build/rave/bench_track.raw" || { echo "no test track (above)"; exit 1; }
+  FLAGS="$FLAGS -DRAVE_BENCH -Wa,-I$ROOT/build/rave"
+fi
 if [ -n "$SOLO" ]; then
   ID=$(grep -E "^#define RAVE_ID_$(echo "$SOLO" | tr a-z A-Z) " "$SK/scenes.h" | awk '{print $3}') || true
   [ -n "$ID" ] || { echo "no scene '$SOLO' in scenes.h"; exit 1; }
   FLAGS="$FLAGS -DRAVE_SOLO=$ID"
 fi
 FQBN="esp32:esp32:esp32s3:FlashSize=8M,PSRAM=opi,FlashMode=qio,PartitionScheme=default_8MB,USBMode=hwcdc,CDCOnBoot=cdc,UploadSpeed=921600"
-OUT="$ROOT/build/PharmacyRave${SOLO:+-$SOLO}"; LOG="$OUT.log"; mkdir -p "$OUT"
+OUT="$ROOT/build/PharmacyRave${SOLO:+-$SOLO}${BENCH:+-bench}"; LOG="$OUT.log"; mkdir -p "$OUT"
 arduino-cli compile --fqbn "$FQBN" \
   --build-property "compiler.cpp.extra_flags=$FLAGS" --build-property "compiler.c.extra_flags=$FLAGS" \
   --build-property "recipe.hooks.prebuild.9.pattern=/bin/cp -f \"$POPKA/boards/amoled143c/partitions.csv\" \"{build.path}/partitions.csv\"" \

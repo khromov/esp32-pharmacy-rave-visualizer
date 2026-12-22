@@ -95,7 +95,8 @@ struct XrPrim {    // a part, in buffer units (LED (i, j) spans [i, i + 1] × [j
 };
 static XrPrim *xr_prim;                     // (rave_alloc)
 static int xr_np;
-static uint8_t *xr_bone_h[2], *xr_fl_h[2];  // render's scratch, per half: the bones' codes (LG × LG), the flesh's
+static uint8_t *xr_bone_h[2];               // PSRAM fallback if kf_pool_used > 5200
+static uint8_t xr_fl_dram[2][XR_FG * XR_FG];  // internal DRAM flesh buffers (2.3 KB total)
 static XrPose xr_from, xr_to, xr_cur;       // the dance: the step's start, its target, now
 static float xr_tt, xr_tlen;                // the step's progress, its length (s)
 static int xr_move, xr_k, xr_mirror;
@@ -119,7 +120,7 @@ static float xr_ex[2], xr_ey[2], xr_eyev;  // the pupils (render's sample units)
 static uint16_t xr_sqt[XR_SQN];         // (internal RAM: read for every LED of a dot)
 #define XR_SKW 29                          // the skull's table: x −7 … 7, y −8 … 7.5 every half LED (int8: sd · 32)
 #define XR_SKH 32
-static int8_t *xr_sku, *xr_skj;           // the skull without its lower jaw; the lower jaw (in its own frame)
+static int8_t xr_sku[XR_SKW * XR_SKH], xr_skj[XR_SKW * XR_SKH];  // DRAM skull SDF tables (1.8 KB)
 struct XrBox {                             // the cells drawn
   int x0, y0, x1, y1;
 };
@@ -384,15 +385,18 @@ static void xr_bolt_to(float tx, float ty) {
   }
 }
 
-static void xray_enter() {
+static void xray_init_tables() {
   if (!xr_prim) {
-    uint8_t *m = (uint8_t *)rave_alloc(XR_NP * sizeof(XrPrim) + 2 * (LN + XR_FG * XR_FG + XR_SKW * XR_SKH));
+    uint8_t *m = (uint8_t *)rave_alloc(XR_NP * sizeof(XrPrim) + 2 * LN);
     if (!m) return;
     xr_prim = (XrPrim *)m, m += XR_NP * sizeof(XrPrim);
-    for (int n = 0; n < 2; n++) xr_bone_h[n] = m, m += LN, xr_fl_h[n] = m, m += XR_FG * XR_FG;
-    xr_sku = (int8_t *)m, xr_skj = (int8_t *)m + XR_SKW * XR_SKH;
+    for (int n = 0; n < 2; n++) xr_bone_h[n] = m, m += LN;
     xr_skull_init();
   }
+}
+static void xray_enter() {
+  xray_init_tables();
+  if (!xr_prim) return;
   xr_cur = xr_from = xr_to = XR_POSES[XP_REST], xr_tt = 1, xr_tlen = 0.15f;
   xr_move = -1, xr_pick_move(false);
   xr_since = 0, xr_sb = 0, xr_tension = 0, xr_idle = 0, xr_pulse = 0, xr_zap = 0, xr_zap_at = -10, xr_hype = 0;
@@ -618,26 +622,35 @@ static void xray_step(float dt) {
 // no scatter (it turns thin lines into noise)
 static inline void xr_warp(int k, int j, float u, float w, float &su, float &sw) {
   float x = u + W.roff[j], y = w;
-  const float q = L_r[k] * (1 / LRAD);
-  if (W.bulge > 0.01f) {
-    const float f = 1 - 0.5f * W.bulge * rmax(0, 1 - q * q);
-    x *= f, y *= f;
-  }
-  if (W.twist > 0.06f) {  // (below that the third is under 4°: skipped)
-    const float th = 0.33f * W.twist * rmax(0, 1 - q) * RPI, c = rcos(th), s = rsin(th), nx = x * c - y * s;
-    y = x * s + y * c, x = nx;
+  if ((W.flags & 1) || W.twist > 0.06f) {
+    const float q = L_r[k] * (1.0f / LRAD);
+    if (W.flags & 1) {
+      const float f = 1.0f - 0.5f * W.bulge * (1.0f - q * q);
+      x *= f, y *= f;
+    }
+    if (W.twist > 0.06f) {  // (below that the third is under 4°: skipped)
+      const int idx = (int)(W.twist * 168.96f * (1.0f - q)) & 1023;
+      const float s = SIN_T[idx], c = SIN_T[idx + 256], nx = x * c - y * s;
+      y = x * s + y * c, x = nx;
+    }
   }
   su = x, sw = y;
 }
 static void xray_render(uint8_t *v, uint8_t *h, int j0, int j1) {
-  if (!xr_prim) return;
-  // The skeleton into this half's own buffers: the rows its LEDs sample — the bulge pulls toward the middle row and
-  // the sway and glitches are sideways, so a half samples itself and a few rows past the middle; the drop's twist
-  // turns them round: then all of it
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len || !xr_prim) return;
+  // The skeleton into this half's own buffers: reuse the free tail of kf_vpool/kf_tpool in internal DRAM
+  // whenever keyframe usage allows (always true for solo xray and normal dissolves; safe PSRAM fallback otherwise)
   const int half = j0 >= LG / 2;
-  uint8_t *const bone = xr_bone_h[half], *const fl = xr_fl_h[half];
-  const int r0 = W.twist > 0.06f ? 0 : xr_imax(0, xr_imin(j0, LG / 2 - 1) - 2);
-  const int r1 = W.twist > 0.06f ? LG - 1 : xr_imin(LG - 1, xr_imax(j1, LG / 2) + 2);
+  const bool use_dram = kf_pool_used <= 6800;
+  uint8_t *const bone = use_dram ? ((half ? kf_tpool : kf_vpool) + 6800) : xr_bone_h[half];
+  uint8_t *const fl = xr_fl_dram[half];
+  const int pad = W.twist > 0.06f ? 3 + (int)(22.0f * W.twist) : 2;
+  const int r0 = xr_imax(0, xr_imin(j0, LG / 2 - 1) - pad);
+  const int r1 = xr_imin(LG - 1, xr_imax(j1, LG / 2) + pad);
   XrBox bb, fb;
   xr_draw(bone, fl, r0, r1, bb, fb);
   // (bilinear reads a cell and the next: from one before the box to one past it, within the rows cleared just now)
@@ -648,10 +661,12 @@ static void xray_render(uint8_t *v, uint8_t *h, int j0, int j1) {
   const float gx1 = xr_imin(fb.x1 + 1, XR_FG - 1), gy1 = xr_imin(fb.y1 + 1, f1);
   const int zm = xr_zmode;
   const float split = W.split;
+  const bool do_split = split > 1.2f, do_eyev = xr_eyev > 8 && zm != 2 && zm != 3, do_bolts = xr_bolts_on;
   for (int j = j0; j <= j1; j++) {
     const float scan = (j & 1) ? 1.0f : 0.62f;
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID;
       float bv;
       int bh;
@@ -661,53 +676,38 @@ static void xray_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       xr_warp(k, j, u, w, su, sw);
       const float fx = su + (LMID - 0.5f), fy = sw + (LMID - 0.5f);
       float qb = 0, qf = 0;
-      if (fx >= sx0 && fx < sx1 && fy >= sy0 && fy < sy1) {  // the bones: bilinear
+      if (fx >= sx0 && fx < sx1 && fy >= sy0 && fy < sy1) {  // the bones: bilinear (zero-skip empty cells)
         const int ix = (int)fx, iy = (int)fy;
-        const float ax = fx - ix, ay = fy - iy;
         const uint8_t *p = bone + iy * LG + ix, *q = p + LG;
-        const float b0 = p[0] + (p[1] - p[0]) * ax, b1 = q[0] + (q[1] - q[0]) * ax;
-        qb = b0 + (b1 - b0) * ay;
+        const int b00 = p[0], b10 = p[1], b01 = q[0], b11 = q[1];
+        if (b00 | b10 | b01 | b11) {
+          const float ax = fx - ix, ay = fy - iy;
+          const float b0 = b00 + (b10 - b00) * ax, b1 = b01 + (b11 - b01) * ax;
+          qb = b0 + (b1 - b0) * ay;
+        }
       }
       const float gx = (fx - 0.5f) * 0.5f, gy = (fy - 0.5f) * 0.5f;
       if (gx >= gx0 && gx < gx1 && gy >= gy0 && gy < gy1) {  // the flesh: bilinear on its half-resolution grid
         const int ix = (int)gx, iy = (int)gy;
-        const float ax = gx - ix, ay = gy - iy;
         const uint8_t *p = fl + iy * XR_FG + ix, *q = p + XR_FG;
-        const float f0 = p[0] + (p[1] - p[0]) * ax, f1 = q[0] + (q[1] - q[0]) * ax;
-        qf = f0 + (f1 - f0) * ay;
+        const int f00 = p[0], f10 = p[1], f01 = q[0], f11 = q[1];
+        if (f00 | f10 | f01 | f11) {
+          const float ax = gx - ix, ay = gy - iy;
+          const float f0v = f00 + (f10 - f00) * ax, f1v = f01 + (f11 - f01) * ax;
+          qf = f0v + (f1v - f0v) * ay;
+        }
       }
-      const float cb = rclamp01((qb - 64) * (1 / 64.0f));  // the bone's coverage (its edge at 96)
-      const float sf = qf * (1 / 64.0f) - 1;               // depth under the skin (LED)
-      const float fill = rclamp01(sf * 1.5f + 0.5f), ol = rclamp01(1 - fabsf(sf - 0.35f) * 1.4f);
-      const int hb = (int)(sw * 0.8f);                     // the bones' hue (a little gradient down the body)
-      float ov, back = bv;
+      float ov;
       int oh = bh;
-      if (zm == 3) {  // the negative: a bright field, the bones black
-        ov = 150 + 60 * rclamp01(1 - fill), oh = 64 + hb;
-        ov *= 1 - cb * 0.97f;
-        ov *= 1 - ol * 0.5f;
-      } else if (zm == 2) {  // the body, lit up
-        ov = bv * 0.2f;
-        const float fv = fill * 170 + ol * 85;
-        if (fv > ov) ov = fv, oh = 128 + hb;
-      } else {
-        ov = back * (0.34f - 0.2f * e);
-        const float film = 20 * e;  // (the scanned region: faintly lit, like X-ray film)
+      const int hb = (int)(sw * 0.8f);  // the bones' hue (a little gradient down the body)
+      if (zm < 2 && qb == 0.0f && qf == 0.0f) {
+        ov = bv * (0.34f - 0.2f * e);
+        const float film = 20.0f * e;
         if (film > ov) ov = film, oh = 150;
-        // the flesh: a dim body with a brighter outline; in the X-ray only a faint ghost of it
-        const float fv = fill * (34 - 22 * e) + ol * (88 - 64 * e);
-        if (fv > ov * 0.8f) oh = 128 + hb;
-        ov = fv + ov * (1 - fill * 0.85f);
-        // the bar (scan lines)
-        const float bar = xr_cb[i] * scan * 230;
+        const float bar = xr_cb[i] * scan * 230.0f;
         if (bar > ov * 0.6f) oh = 70;
         ov = rmax(ov, bar + ov * 0.3f);
-        // the bones: hidden under the flesh, glowing in the X-ray
-        const float bv2 = cb * 255 * e;
-        if (bv2 > 40) oh = hb;
-        ov = rmax(ov * (1 - cb), bv2);
-        // ghosts of the bones on the kick (the warp's split)
-        if (split > 1.2f && cb < 0.3f && e > 0.15f) {
+        if (do_split && e > 0.15f) {
           const int gl = (int)(fx - split + 0.5f), gr = (int)(fx + split + 0.5f), gy2 = (int)(fy + 0.5f);
           if (gy2 >= r0 && gy2 <= r1) {
             const int gb = (unsigned)gl < LG ? bone[gy2 * LG + gl] : 0, gr2 = (unsigned)gr < LG ? bone[gy2 * LG + gr] : 0;
@@ -715,13 +715,51 @@ static void xray_render(uint8_t *v, uint8_t *h, int j0, int j1) {
             else if (gr2 > 120) ov = rmax(ov, 70 * e), oh = hb + 64;
           }
         }
+      } else {
+        const float cb = rclamp01((qb - 64) * (1 / 64.0f));  // the bone's coverage (its edge at 96)
+        const float sf = qf * (1 / 64.0f) - 1;               // depth under the skin (LED)
+        const float fill = rclamp01(sf * 1.5f + 0.5f), ol = rclamp01(1 - fabsf(sf - 0.35f) * 1.4f);
+        if (zm == 3) {  // the negative: a bright field, the bones black
+          ov = 150 + 60 * rclamp01(1 - fill), oh = 64 + hb;
+          ov *= 1 - cb * 0.97f;
+          ov *= 1 - ol * 0.5f;
+        } else if (zm == 2) {  // the body, lit up
+          ov = bv * 0.2f;
+          const float fv = fill * 170 + ol * 85;
+          if (fv > ov) ov = fv, oh = 128 + hb;
+        } else {
+          ov = bv * (0.34f - 0.2f * e);
+          const float film = 20 * e;  // (the scanned region: faintly lit, like X-ray film)
+          if (film > ov) ov = film, oh = 150;
+          // the flesh: a dim body with a brighter outline; in the X-ray only a faint ghost of it
+          const float fv = fill * (34 - 22 * e) + ol * (88 - 64 * e);
+          if (fv > ov * 0.8f) oh = 128 + hb;
+          ov = fv + ov * (1 - fill * 0.85f);
+          // the bar (scan lines)
+          const float bar = xr_cb[i] * scan * 230;
+          if (bar > ov * 0.6f) oh = 70;
+          ov = rmax(ov, bar + ov * 0.3f);
+          // the bones: hidden under the flesh, glowing in the X-ray
+          const float bv2 = cb * 255 * e;
+          if (bv2 > 40) oh = hb;
+          ov = rmax(ov * (1 - cb), bv2);
+          // ghosts of the bones on the kick (the warp's split)
+          if (do_split && cb < 0.3f && e > 0.15f) {
+            const int gl = (int)(fx - split + 0.5f), gr = (int)(fx + split + 0.5f), gy2 = (int)(fy + 0.5f);
+            if (gy2 >= r0 && gy2 <= r1) {
+              const int gb = (unsigned)gl < LG ? bone[gy2 * LG + gl] : 0, gr2 = (unsigned)gr < LG ? bone[gy2 * LG + gr] : 0;
+              if (gb > 120 && gb >= gr2) ov = rmax(ov, 70 * e), oh = hb - 64;
+              else if (gr2 > 120) ov = rmax(ov, 70 * e), oh = hb + 64;
+            }
+          }
+        }
       }
-      if (xr_eyev > 8 && zm != 2 && zm != 3 && e > 0.3f) {  // the pupils, glowing
+      if (do_eyev && e > 0.3f) {  // the pupils, glowing
         const float ax0 = fx - xr_ex[0], ay0 = fy - xr_ey[0], ax1 = fx - xr_ex[1], ay1 = fy - xr_ey[1];
         const float d2 = rmin(ax0 * ax0 + ay0 * ay0, ax1 * ax1 + ay1 * ay1);
         if (d2 < 1.0f) ov = rmax(ov, xr_eyev * (1 - d2)), oh = hb + 90;
       }
-      if (xr_bolts_on && (xr_bolt[k >> 3] >> (k & 7) & 1)) ov = 255, oh = 40;
+      if (do_bolts && (xr_bolt[k >> 3] >> (k & 7) & 1)) ov = 255, oh = 40;
       v[k] = clamp8(ov), h[k] = (uint8_t)oh;
     }
   }

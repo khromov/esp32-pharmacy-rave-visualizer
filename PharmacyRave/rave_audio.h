@@ -8,6 +8,14 @@
 #include "rave.h"
 #ifdef ARDUINO
 #include "dsps_fft2r.h"  // (Espressif's FFT: the S3's vector instructions, ~6x the plain loop below)
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+static SemaphoreHandle_t au_snap_mx;
+static inline void au_snap_lock() { if (au_snap_mx) xSemaphoreTake(au_snap_mx, portMAX_DELAY); }
+static inline void au_snap_unlock() { if (au_snap_mx) xSemaphoreGive(au_snap_mx); }
+#else
+static inline void au_snap_lock() {}
+static inline void au_snap_unlock() {}
 #endif
 
 #define FFT_N 1024
@@ -19,15 +27,18 @@
 #define REF_DB 140.23f  // a full-scale sine's power in a band: 10·lg(1.5 · (32768 · 1024 / 4)²)
 
 static int au_rate = 22050;
-static float fre[FFT_N], fim[FFT_N], au_win[FFT_N], tw_c[FFT_N / 2], tw_s[FFT_N / 2];
+static float au_win[FFT_N];
+#ifndef ARDUINO
+static float fre[FFT_N], fim[FFT_N], tw_c[FFT_N / 2], tw_s[FFT_N / 2];
 static uint16_t au_rev[FFT_N];
+#endif
 static int16_t au_hist[FFT_N];
 static int au_at, au_fresh, au_runs;
 static int b_k0[NB], b_k1[NB];
 static float b_w0[NB], b_w1[NB], b_tilt[NB], bdb[NB], au_tgt[NB], au_prev[NB];
 static bool au_tgt_new;
 #ifdef ARDUINO
-static float au_fc[2 * FFT_N] __attribute__((aligned(16)));  // (re, im) pairs for esp-dsp
+static float au_fc[FFT_N] __attribute__((aligned(16)));  // 512 complex (re, im) pairs for 1024-pt real FFT
 static bool au_dsp;
 #endif
 static float au_top = TOP_MIN;
@@ -47,8 +58,9 @@ static int bt_n;
 static void audio_init(int rate) {
   au_rate = rate;
 #ifdef ARDUINO
-  if (!au_dsp) au_dsp = dsps_fft2r_init_fc32(nullptr, FFT_N) == ESP_OK;
-#endif
+  if (!au_dsp) au_dsp = dsps_fft2r_init_fc32(nullptr, FFT_N / 2) == ESP_OK;
+  for (int i = 0; i < FFT_N; i++) au_win[i] = 0.5f - 0.5f * cosf(2 * RPI * i / FFT_N);
+#else
   int bits = 0;
   while ((1 << bits) < FFT_N) bits++;
   for (int i = 0; i < FFT_N; i++) {
@@ -59,11 +71,13 @@ static void audio_init(int rate) {
     au_win[i] = 0.5f - 0.5f * cosf(2 * RPI * i / FFT_N);
   }
   for (int i = 0; i < FFT_N / 2; i++) tw_c[i] = cosf(2 * RPI * i / FFT_N), tw_s[i] = -sinf(2 * RPI * i / FFT_N);
+#endif
   const float df = (float)rate / FFT_N;
   for (int b = 0; b < NB; b++) {
     const float flo = F_LO * powf(F_HI / F_LO, (float)b / NB), fhi = F_LO * powf(F_HI / F_LO, (float)(b + 1) / NB);
     const float lo = flo / df, hi = fhi / df;
     b_k0[b] = (int)floorf(lo + 0.5f), b_k1[b] = (int)floorf(hi + 0.5f);
+    if (b_k1[b] >= FFT_N / 2) b_k1[b] = FFT_N / 2 - 1;
     if (b_k0[b] == b_k1[b]) b_w0[b] = hi - lo, b_w1[b] = 0;
     else b_w0[b] = (b_k0[b] + 0.5f) - lo, b_w1[b] = hi - (b_k1[b] - 0.5f);
     const float fc = sqrtf(flo * fhi);
@@ -71,6 +85,7 @@ static void audio_init(int rate) {
   }
   au_loud_s = au_loud_l = -90, au_warm = false;
 }
+#ifndef ARDUINO
 static void fft_run() {
   for (int len = 2; len <= FFT_N; len <<= 1) {
     const int half = len >> 1, step = FFT_N / len;
@@ -84,6 +99,7 @@ static void fft_run() {
       }
   }
 }
+#endif
 
 static void onset(float flux, float loud, float dt, uint32_t now) {
   const float sd = sqrtf(fl_var);
@@ -132,35 +148,47 @@ static void onset(float flux, float loud, float dt, uint32_t now) {
 }
 
 static void analyze(uint32_t now) {
-  float mean = 0;
-  for (int i = 0, j = au_at; i < FFT_N; i++, j = (j + 1) & (FFT_N - 1)) mean += au_hist[j];
-  mean *= 1.0f / FFT_N;
+  int32_t sum = 0;
+  for (int i = 0; i < FFT_N; i++) sum += au_hist[i];
+  const float mean = sum * (1.0f / FFT_N);
 #ifdef ARDUINO
-  const bool dsp = au_dsp;
-#else
-  const bool dsp = false;
-#endif
-  if (dsp) {
-#ifdef ARDUINO
-    for (int i = 0, j = au_at; i < FFT_N; i++, j = (j + 1) & (FFT_N - 1))
-      au_fc[2 * i] = (au_hist[j] - mean) * au_win[i], au_fc[2 * i + 1] = 0;
-    dsps_fft2r_fc32(au_fc, FFT_N);
-    dsps_bit_rev_fc32(au_fc, FFT_N);
-    for (int k = 0; k <= b_k1[NB - 1]; k++) fre[k] = au_fc[2 * k], fim[k] = au_fc[2 * k + 1];
-#endif
-  } else {
-    for (int i = 0, j = au_at; i < FFT_N; i++, j = (j + 1) & (FFT_N - 1)) {
-      const int r = au_rev[i];
-      fre[r] = (au_hist[j] - mean) * au_win[i], fim[r] = 0;
-    }
-    fft_run();
+  if (au_dsp) {
+    const int n1 = FFT_N - au_at;
+    for (int i = 0; i < n1; i++) au_fc[i] = (au_hist[au_at + i] - mean) * au_win[i];
+    for (int i = 0; i < au_at; i++) au_fc[n1 + i] = (au_hist[i] - mean) * au_win[n1 + i];
+    dsps_fft2r_fc32(au_fc, FFT_N / 2);
+    dsps_bit_rev_fc32(au_fc, FFT_N / 2);
   }
+  auto bin_pow = [](int k) -> float {
+    if (!au_dsp) return 0;
+    if (k == 0) {
+      const float r = au_fc[0] + au_fc[1];
+      return r * r;
+    }
+    const int m = FFT_N / 2 - k;
+    const float rk = au_fc[2 * k], ik = au_fc[2 * k + 1];
+    const float rm = au_fc[2 * m], im = au_fc[2 * m + 1];
+    const float er = 0.5f * (rk + rm), ei = 0.5f * (ik - im);
+    const float or_ = 0.5f * (ik + im), oi = 0.5f * (rm - rk);
+    const float ck = SIN_T[k + 256], sk = SIN_T[k];  // cos(2pi*k/1024), +sin(2pi*k/1024)
+    const float xr = er + (or_ * ck + oi * sk);
+    const float xi = ei + (oi * ck - or_ * sk);
+    return xr * xr + xi * xi;
+  };
+#else
+  for (int i = 0, j = au_at; i < FFT_N; i++, j = (j + 1) & (FFT_N - 1)) {
+    const int r = au_rev[i];
+    fre[r] = (au_hist[j] - mean) * au_win[i], fim[r] = 0;
+  }
+  fft_run();
+  auto bin_pow = [](int k) -> float { return fre[k] * fre[k] + fim[k] * fim[k]; };
+#endif
   float mx = -200, tot = 0;
   for (int b = 0; b < NB; b++) {
     float p = 0;
     for (int k = b_k0[b]; k <= b_k1[b]; k++) {
       const float w = k == b_k0[b] ? b_w0[b] : k == b_k1[b] ? b_w1[b] : 1;
-      p += w * (fre[k] * fre[k] + fim[k] * fim[k]);
+      p += w * bin_pow(k);
     }
     tot += p;
     bdb[b] = 10 * log10f(p + 1e-3f) - REF_DB + b_tilt[b];
@@ -174,13 +202,17 @@ static void analyze(uint32_t now) {
   for (int b = 0; b < NB; b++) lv[b] = rclamp01((bdb[b] - floor_db) / RANGE);
   for (int b = 0; b < 6; b++) flux += rmax(0, lv[b] - au_prev[b]);  // the lowest bands (60–140 Hz): the kick
   memcpy(au_prev, lv, sizeof lv);
-  onset(flux, 10 * log10f(tot + 1e-3f) - REF_DB, dt, now);
+  const float loud_db = 10 * log10f(tot + 1e-3f) - REF_DB;
+  au_snap_lock();
+  onset(flux, loud_db, dt, now);
   for (int b = 0; b < NB; b++) {
     const float l = lv[b > 0 ? b - 1 : b], r = lv[b < NB - 1 ? b + 1 : b];
     const float v = 0.2f * l + 0.6f * lv[b] + 0.2f * r;
     if (!au_tgt_new || v > au_tgt[b]) au_tgt[b] = v;
   }
   au_tgt_new = true;
+  au_heard_ms = now;
+  au_snap_unlock();
 }
 
 // Samples as they come (mono 16-bit, au_rate); now — ms. At most 8 spectra a frame (after a long stall the rest are skipped)
@@ -190,22 +222,33 @@ static void audio_push(const int16_t *s, int n, uint32_t now) {
     if (++au_fresh >= HOP) {
       au_fresh = 0;
       if (au_runs++ < 8) analyze(now);
-      au_heard_ms = now;
+      else {
+        au_snap_lock();
+        au_heard_ms = now;
+        au_snap_unlock();
+      }
     }
   }
 }
 // Once a frame: A from what was heard since the last one
 static void audio_frame(float dt, uint32_t now) {
+  float tgt[NB];
+  au_snap_lock();
   au_runs = 0;
   if ((int32_t)(now - au_heard_ms) > 500)  // (the samples stopped: quiet, not the last spectrum for good)
     memset(au_tgt, 0, sizeof au_tgt), au_bpm = 0, bt_n = 0, memset(ioi, 0, sizeof ioi), au_loud_s = au_loud_l = -90, au_warm = false;
   A.bpm = au_bpm, A.loud_s = au_loud_s, A.loud_l = au_loud_l;
+  memcpy(tgt, au_tgt, sizeof tgt);
+  au_tgt_new = false;
+  A.beat = au_beat, A.beat_str = au_str, A.drop = au_drop;
+  au_beat = au_drop = false, au_str = 0;
+  const uint32_t lbm = last_beat_ms;
+  au_snap_unlock();
   const float up = 1 - expf(-dt / 0.02f);
   for (int b = 0; b < NB; b++) {
-    const float t = au_tgt[b];
+    const float t = tgt[b];
     A.lvl[b] = t > A.lvl[b] ? A.lvl[b] + (t - A.lvl[b]) * up : rmax(t, A.lvl[b] - 1.6f * dt);
   }
-  au_tgt_new = false;
   float e = 0, bs = 0, md = 0, tr = 0;
   for (int b = 0; b < NB; b++) e += A.lvl[b];
   for (int b = 0; b < 6; b++) bs += A.lvl[b];
@@ -214,10 +257,8 @@ static void audio_frame(float dt, uint32_t now) {
   const float ke = 1 - expf(-dt / 0.08f);
   A.E += (e / NB - A.E) * ke, A.BASS += (bs / 6 - A.BASS) * ke, A.MID += (md / 12 - A.MID) * ke;
   A.TREB += (tr / 12 - A.TREB) * ke;
-  A.beat = au_beat, A.beat_str = au_str, A.drop = au_drop;
-  au_beat = au_drop = false, au_str = 0;
   A.K *= expf(-dt / 0.16f);
   if (A.beat) A.K = rmax(A.K, A.beat_str), A.beats++;
-  const int32_t since = (int32_t)(now - last_beat_ms);  // (a beat stamped by sample time can be a little after now)
+  const int32_t since = (int32_t)(now - lbm);  // (a beat stamped by sample time can be a little after now)
   A.since_beat = since > 0 ? since / 1000.0f : 0;
 }

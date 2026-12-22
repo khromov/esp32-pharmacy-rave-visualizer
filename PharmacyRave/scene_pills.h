@@ -29,11 +29,14 @@ struct PillsObj {
   uint8_t kind, flags, hue_a, hue_b, band;  // a half: hue_a its own, hue_b its inside's
 };
 struct PillsDraw {  // one object, ready for render (step makes these): its keyframes, where, a turn and a scale, colors
+  KfPair p;
   const uint8_t *f0, *f1;
-  float bl, cx, cy, r2, a, b, ox, oy, bright;
+  float bl, cx, cy, r2, a, b, ox, oy;
+  float a256, b256, ox256, oy256, lim_xf, lim_yf;  // direct Q24.8 transform into DRAM KfPair
   float u0, u1;              // the columns (sample space) its lit box covers, turned
+  float br_mul[4];           // per tag (0 cap, 1 body, 2 seam, 3 inside): bright * mul / 128
   int8_t w, x0, y0, x1, y1;  // the sprite's width; the box of taps worth sampling (lit in either frame)
-  uint8_t hue[4], mul[4];    // per tag (0 cap, 1 body, 2 seam, 3 inside): hue, brightness ×/128
+  uint8_t hue[4];            // per tag hue
 };
 struct PillsGran {
   float x, y, vx, vy, life;
@@ -49,8 +52,10 @@ static PillsDraw pills_d[PILLS_MAX];  // near first
 static uint32_t pills_rows[LG];       // which pills_d reach each row (of the sample space)
 static PillsBurst pills_b[PILLS_NB];
 static PillsGran *pills_g;            // the granules (rave_alloc)
-static uint8_t *pills_gv, *pills_gh;  // the granules as drawn, per LED: brightness (fading trails), hue (rave_alloc)
+static uint8_t pills_gv[LN];          // granules brightness per LED in DRAM (4.3 KB: skips PSRAM on every storm LED)
+static uint8_t *pills_gh;             // granules hue per LED (rave_alloc; read only when lit)
 static uint8_t pills_grow[LG];        // rows of pills_gv with anything lit (the rest: skipped by the fade and render)
+static bool pills_g_any;
 static int pills_gnext;
 static uint8_t pills_hue;
 static float pills_spinup, pills_storm, pills_storm_cd, pills_storm_ang, pills_spawn_cd, pills_idle, pills_gather,
@@ -147,6 +152,7 @@ static void pills_gran(float x, float y, float vx, float vy, uint8_t ha, uint8_t
   PillsGran &g = pills_g[pills_gnext];
   pills_gnext = (pills_gnext + 1) % PILLS_GN;
   g.x = x, g.y = y, g.vx = vx, g.vy = vy, g.life = life > 0 ? life : pills_rnd(0.6f, 1.25f), g.on = 1;
+  pills_g_any = true;
   const uint32_t r = rrand() % 10;
   g.hue = (uint8_t)((r < 5 ? ha : r < 8 ? hb : rrand()) + rrand() % 20);
 }
@@ -189,8 +195,9 @@ static void pills_crack(int o, float str) {
   const uint8_t fh = (uint8_t)((p.hue_a + p.hue_b) / 2 + 128);
   pills_burst(p.x, p.y, fh, 0.6f + 0.4f * str, p.len / 22);
   const int ns = (int)((8 + 14 * str) * (p.flags & PILLS_HERO ? 2.5f : 1));  // sparks: a starburst, fast and short
+  const float da = (2 * RPI) / ns;
   for (int c = 0; c < ns; c++) {
-    const float a = (c + rrandf()) * (2 * RPI) / ns, sp = pills_rnd(45, 90);
+    const float a = (c + rrandf()) * da, sp = pills_rnd(45, 90);
     pills_gran(p.x, p.y, sp * cosf(a), sp * sinf(a), fh, (uint8_t)(fh + 40), pills_rnd(0.18f, 0.4f));
   }
 }
@@ -209,12 +216,14 @@ static int pills_ripest(uint8_t want, float min_age) {  // the oldest capsule of
 
 static void pills_enter() {
   if (!pills_g) {
-    pills_g = (PillsGran *)rave_alloc(sizeof(PillsGran) * PILLS_GN + 2 * LN);  // (one block: all of it or none)
-    if (pills_g) pills_gv = (uint8_t *)(pills_g + PILLS_GN), pills_gh = pills_gv + LN;
+    pills_g = (PillsGran *)rave_alloc(sizeof(PillsGran) * PILLS_GN + LN);
+    if (pills_g) pills_gh = (uint8_t *)(pills_g + PILLS_GN);
   }
   memset(pills_o, 0, sizeof pills_o), memset(pills_b, 0, sizeof pills_b), memset(pills_rows, 0, sizeof pills_rows);
-  if (pills_g) memset(pills_g, 0, sizeof(PillsGran) * PILLS_GN), memset(pills_gv, 0, LN);
+  if (pills_g) memset(pills_g, 0, sizeof(PillsGran) * PILLS_GN);
+  memset(pills_gv, 0, sizeof pills_gv);
   memset(pills_grow, 0, sizeof pills_grow);
+  pills_g_any = false;
   pills_storm = 0, pills_spinup = 1.2f, pills_gather = 0, pills_idle = 0, pills_spawn_cd = 0.6f;
   for (int n = 0; n < PILLS_N - 1; n++) pills_spawn(true);  // (it arrives with them already there, and one flying in)
   pills_spawn(false);
@@ -245,11 +254,18 @@ static void pills_prep(const PillsObj &p, int slot) {
   d.ox = kf.w * 0.5f, d.oy = kf.h * 0.5f, d.w = kf.w;
   const int bx0 = rmin(box[fa][0], box[fb][0]), by0 = rmin(box[fa][1], box[fb][1]);
   const int bx1 = rmax(box[fa][2], box[fb][2]), by1 = rmax(box[fa][3], box[fb][3]);
-  d.x0 = (int8_t)rmax(0, bx0 - 1), d.y0 = (int8_t)rmax(0, by0 - 1);  // (taps ix, ix + 1 both inside the sprite)
-  d.x1 = (int8_t)rmin(bx1, kf.w - 2), d.y1 = (int8_t)rmin(by1, kf.h - 2);
-  const float ex = rmax(fabsf(bx0 - d.ox), fabsf(bx1 + 1 - d.ox)), ey = rmax(fabsf(by0 - d.oy), fabsf(by1 + 1 - d.oy));
-  const float r = sqrtf(ex * ex + ey * ey) * s + 1;
-  d.r2 = r * r;
+  d.p = kf_pair_box(kf, fa, fb, d.bl, bx0, by0, bx1, by1);
+  if (d.p.mv) {
+    d.a256 = d.a * 256.0f, d.b256 = d.b * 256.0f;
+    d.ox256 = (d.ox - d.p.ox) * 256.0f, d.oy256 = (d.oy - d.p.oy) * 256.0f;
+    d.lim_xf = (float)d.p.lim_x8, d.lim_yf = (float)d.p.lim_y8;
+  } else {
+    d.x0 = (int8_t)rmax(0, bx0 - 1), d.y0 = (int8_t)rmax(0, by0 - 1);  // (taps ix, ix + 1 both inside the sprite)
+    d.x1 = (int8_t)rmin(bx1, kf.w - 2), d.y1 = (int8_t)rmin(by1, kf.h - 2);
+    const float ex = rmax(fabsf(bx0 - d.ox), fabsf(bx1 + 1 - d.ox)), ey = rmax(fabsf(by0 - d.oy), fabsf(by1 + 1 - d.oy));
+    const float r = sqrtf(ex * ex + ey * ey) * s + 1;
+    d.r2 = r * r;
+  }
   // the lit box turned onto the panel: its bounding rows and columns (tighter than the circle for a lying capsule)
   const float cs = ca * s, sn = sa * s;
   float lo_u = 1e9f, hi_u = -1e9f, lo_w = 1e9f, hi_w = -1e9f;
@@ -266,13 +282,13 @@ static void pills_prep(const PillsObj &p, int slot) {
   if (half) br = (1.1f + 0.5f * p.pop) * rclamp01((p.ttl - p.age) / 0.45f);
   else if (p.flags & PILLS_HERO) br = 0.95f + 0.35f * p.pop;
   else br = (0.8f + 0.25f * rmin(1, p.z)) * (0.8f + 0.35f * A.lvl[p.band]) * (1 + 0.3f * p.pop);
-  d.bright = br;
+  const float br128 = br * (1.0f / 128.0f);
   if (half) {  // outside its own color, inside glowing in another
     d.hue[0] = d.hue[1] = d.hue[2] = p.hue_a, d.hue[3] = p.hue_b;
-    d.mul[0] = d.mul[1] = 128, d.mul[2] = 128, d.mul[3] = 220;
+    d.br_mul[0] = d.br_mul[1] = d.br_mul[2] = br, d.br_mul[3] = br128 * 220.0f;
   } else {
     d.hue[0] = p.hue_a, d.hue[1] = p.hue_b, d.hue[2] = p.hue_a, d.hue[3] = p.hue_b;
-    d.mul[0] = d.mul[1] = 128, d.mul[2] = 40, d.mul[3] = 128;  // (the seam: dark — two pieces)
+    d.br_mul[0] = d.br_mul[1] = d.br_mul[3] = br, d.br_mul[2] = br128 * 40.0f;  // (the seam: dark — two pieces)
   }
 }
 
@@ -323,7 +339,7 @@ static void pills_step(float dt) {
       const float a = pills_rnd(0, 2 * RPI), s = 5 + 14 * A.beat_str;
       p.vx += s * cosf(a), p.vy += s * sinf(a), p.spin += pills_rnd(-2, 2) * A.beat_str;
     }
-    if (pills_g)  // the granules lying on the glass jump
+    if (pills_g && pills_g_any)  // the granules lying on the glass jump
       for (int c = 0; c < PILLS_GN; c++) {
         PillsGran &g = pills_g[c];
         if (g.on && g.y > 8 && g.x * g.x + g.y * g.y > 24 * 24)
@@ -349,29 +365,31 @@ static void pills_step(float dt) {
     pills_spawn(false), pills_spawn_cd = normals < PILLS_N - 2 ? 0.08f : 0.25f;  // (after the hero: a quick refill)
   pills_storm -= dt;
 
-  // Motion
+  // Motion (hoist per-frame exponential decays once instead of up to 110 expf() calls per drop frame)
   const float vc = 5 + 12 * E, drag = 1 - expf(-dt / 0.7f);
+  const float pop_dr = expf(-dt / 0.16f), emit_k = 1 - pop_dr;
+  const float flip_k = 1 - expf(-dt / (calm ? 0.3f : 0.075f));
+  const float half_dr = expf(-dt / 0.3f), spin_dr = expf(-dt / 1.5f);
   for (int o = 0; o < PILLS_MAX; o++) {
     PillsObj &p = pills_o[o];
     if (p.kind == PILLS_FREE) continue;
-    p.age += dt, p.pop *= expf(-dt / 0.16f);
+    p.age += dt, p.pop *= pop_dr;
     if (p.kind == PILLS_HALF) p.tum += p.trate * dt;
     else {
       p.tum += p.trate * (0.15f + 0.8f * E) * dt;
       if (calm && !(p.flags & PILLS_HERO) && rrandf() < 0.22f * dt) p.flipt += 0.5f * (p.trate < 0 ? -1 : 1);
     }
-    p.flip += (p.flipt - p.flip) * (1 - expf(-dt / (calm ? 0.3f : 0.075f)));  // (calm: lazy flips now and then)
+    p.flip += (p.flipt - p.flip) * flip_k;  // (calm: lazy flips now and then)
     const float wf = floorf(p.flip);
     p.tum -= floorf(p.tum), p.flip -= wf, p.flipt -= wf;
     p.ang += p.spin * (p.kind == PILLS_HALF ? 1 : pills_tmul) * dt;
     if (p.ang > 2 * RPI) p.ang -= 2 * RPI;
     if (p.ang < 0) p.ang += 2 * RPI;
     if (p.kind == PILLS_HALF) {
-      const float dr = expf(-dt / 0.3f);
-      p.vx *= dr, p.vy = p.vy * dr + 60 * dt, p.spin *= expf(-dt / 1.5f);
+      p.vx *= half_dr, p.vy = p.vy * half_dr + 60 * dt, p.spin *= spin_dr;
       if (p.age > p.ttl) p.kind = PILLS_FREE;
       if (p.emit >= 1) {  // pouring its granules out of the open end, as it spins (spiral sprays)
-        float take = p.emit * (1 - expf(-dt / 0.16f));
+        float take = p.emit * emit_k;
         p.emit -= take;
         const float th = 2 * RPI * p.tum, ct = cosf(th), upm = p.len / PILLS_LEN;
         const float ox = -sinf(p.ang), oy = cosf(p.ang), sg = ct < 0 ? -1.f : 1.f, reach = 0.5f * 1.04f * upm * ct;
@@ -423,49 +441,61 @@ static void pills_step(float dt) {
       for (int i = 0; i < LG; i++) any |= r[i] = r[i] * keep >> 8;
       pills_grow[j] = any;
     }
-    const float damp = expf(-dt / 1.6f);
-    for (int c = 0; c < PILLS_GN; c++) {
-      PillsGran &g = pills_g[c];
-      if (!g.on) continue;
-      if ((g.life -= dt) <= 0) {
-        g.on = 0;
-        continue;
+    if (pills_g_any) {
+      const float damp = expf(-dt / 1.6f);
+      bool any_g = false;
+      for (int c = 0; c < PILLS_GN; c++) {
+        PillsGran &g = pills_g[c];
+        if (!g.on) continue;
+        if ((g.life -= dt) <= 0) {
+          g.on = 0;
+          continue;
+        }
+        any_g = true;
+        g.vy += 110 * dt, g.vx *= damp, g.vy *= damp;
+        g.x += g.vx * dt, g.y += g.vy * dt;
+        const float d2 = g.x * g.x + g.y * g.y;
+        if (d2 > PILLS_WALL * PILLS_WALL) {
+          const float id = 1.0f / sqrtf(d2), nx = g.x * id, ny = g.y * id, vn = g.vx * nx + g.vy * ny;
+          if (vn > 0) g.vx -= 1.4f * vn * nx, g.vy -= 1.4f * vn * ny, g.vx *= 0.9f, g.vy *= 0.9f;
+          g.x = nx * PILLS_WALL, g.y = ny * PILLS_WALL;
+        }
+        float b = 255 * rmin(1, g.life * 1.6f);
+        if ((rrand() & 15) < 3) b *= 0.35f + 0.65f * (1 - A.TREB);  // (they glitter with the treble)
+        const int i = rfloor(g.x + LMID), j = rfloor(g.y + LMID);
+        if ((unsigned)i < LG && (unsigned)j < LG) {
+          const int k = j * LG + i;
+          if (b > pills_gv[k]) pills_gv[k] = (uint8_t)b, pills_gh[k] = g.hue, pills_grow[j] = 1;
+        }
       }
-      g.vy += 110 * dt, g.vx *= damp, g.vy *= damp;
-      g.x += g.vx * dt, g.y += g.vy * dt;
-      const float d2 = g.x * g.x + g.y * g.y;
-      if (d2 > PILLS_WALL * PILLS_WALL) {
-        const float d = sqrtf(d2), nx = g.x / d, ny = g.y / d, vn = g.vx * nx + g.vy * ny;
-        if (vn > 0) g.vx -= 1.4f * vn * nx, g.vy -= 1.4f * vn * ny, g.vx *= 0.9f, g.vy *= 0.9f;
-        g.x = nx * PILLS_WALL, g.y = ny * PILLS_WALL;
-      }
-      float b = 255 * rmin(1, g.life * 1.6f);
-      if ((rrand() & 15) < 3) b *= 0.35f + 0.65f * (1 - A.TREB);  // (they glitter with the treble)
-      const int i = rfloor(g.x + LMID), j = rfloor(g.y + LMID);
-      if ((unsigned)i < LG && (unsigned)j < LG) {
-        const int k = j * LG + i;
-        if (b > pills_gv[k]) pills_gv[k] = (uint8_t)b, pills_gh[k] = g.hue, pills_grow[j] = 1;
-      }
+      pills_g_any = any_g;
     }
+    const float burst_dr = expf(-dt / 0.13f);
     for (auto &f : pills_b) {
       if (f.s < 0.03f) continue;
-      const float rc = f.size * (1.2f + 4.5f * f.s * f.s);  // the core: a bright disc, shrinking as it fades
-      for (int j = rfloor(f.y - rc + LMID); j <= rfloor(f.y + rc + LMID); j++)
-        for (int i = rfloor(f.x - rc + LMID); i <= rfloor(f.x + rc + LMID); i++) {
-          if ((unsigned)i >= LG || (unsigned)j >= LG) continue;
-          const float dx = i + 0.5f - LMID - f.x, dy = j + 0.5f - LMID - f.y, q = (dx * dx + dy * dy) / (rc * rc);
-          const int b = (int)(255 * f.s * (1.2f - q)), k = j * LG + i;
-          if (q < 1 && b > pills_gv[k])  // (sparkling, its hue running out from the middle: it bursts in color)
-            pills_gv[k] = (uint8_t)rmin(255, b), pills_gh[k] = (uint8_t)(f.hue + (int)(q * 110) + (rrand() & 31)), pills_grow[j] = 1;
+      const float rc = f.size * (1.2f + 4.5f * f.s * f.s), rc2 = rc * rc, irc2 = 1.0f / rc2, bs = 255.0f * f.s;
+      const int bj0 = rmax(0, rfloor(f.y - rc + LMID)), bj1 = rmin(LG - 1, rfloor(f.y + rc + LMID));
+      const int bi0 = rmax(0, rfloor(f.x - rc + LMID)), bi1 = rmin(LG - 1, rfloor(f.x + rc + LMID));
+      for (int j = bj0; j <= bj1; j++) {
+        const float dy = j + 0.5f - LMID - f.y, dy2 = dy * dy;
+        for (int i = bi0; i <= bi1; i++) {
+          const float dx = i + 0.5f - LMID - f.x, d2 = dx * dx + dy2;
+          if (d2 >= rc2) continue;
+          const float q = d2 * irc2;
+          const int b = (int)(bs * (1.2f - q)), k = j * LG + i;
+          if (b > pills_gv[k])  // (sparkling, its hue running out from the middle: it bursts in color)
+            pills_gv[k] = (uint8_t)(b > 255 ? 255 : b), pills_gh[k] = (uint8_t)(f.hue + (int)(q * 110) + (rrand() & 31)), pills_grow[j] = 1;
         }
+      }
       const int n = 8 + (int)(f.r * 6.3f), b = (int)(230 * f.s);  // the ring
+      const float rda = (2 * RPI) / n;
       for (int c = 0; c < n; c++) {
-        const float a = c * (2 * RPI) / n;
+        const float a = c * rda;
         const int i = rfloor(f.x + f.r * rcos(a) + LMID), j = rfloor(f.y + f.r * rsin(a) + LMID);
         if ((unsigned)i < LG && (unsigned)j < LG && b > pills_gv[j * LG + i])
           pills_gv[j * LG + i] = b, pills_gh[j * LG + i] = f.hue + 20, pills_grow[j] = 1;
       }
-      f.r += 80 * dt, f.s *= expf(-dt / 0.13f);
+      f.r += 80 * dt, f.s *= burst_dr;
     }
   }
 
@@ -481,8 +511,14 @@ static void pills_step(float dt) {
   for (int m = 0; m < n; m++) pills_prep(pills_o[idx[m]], m);
 }
 
-// One object's sprite at (X, Y) (its own LED units): brightness, tag — bilinear, the two frames blended (as kf_at)
+// One object's sprite at (X, Y) (its own LED units): brightness, tag — integer DRAM cache (flash fallback if pool full)
 static inline int pills_kf(const PillsDraw &d, float X, float Y, int &tag) {
+  if (d.p.mv) {
+    int v;
+    kf_at(d.p, X, Y, v, tag);
+    tag &= 3;
+    return v;
+  }
   const float fx = X - 0.5f, fy = Y - 0.5f;
   const int ix = rfloor(fx), iy = rfloor(fy);
   if (ix < d.x0 || iy < d.y0 || ix > d.x1 || iy > d.y1) return 0;
@@ -506,6 +542,10 @@ static inline float pills_at(float su, float sw, int &hue, float &shade) {
   const int jr = rfloor(sw + LMID);
   if ((unsigned)jr >= LG) return 0;
   uint32_t m = pills_rows[jr];
+  if (!m) {
+    hue = 0;
+    return 0;
+  }
   float edge = 0, ev = 0;
   int eh = 0;
   while (m) {
@@ -514,14 +554,35 @@ static inline float pills_at(float su, float sw, int &hue, float &shade) {
     const PillsDraw &d = pills_d[o];
     if (su < d.u0 || su > d.u1) continue;
     const float dx = su - d.cx, dy = sw - d.cy;
-    if (dx * dx + dy * dy > d.r2) continue;
-    int tag;
-    const int v = pills_kf(d, d.ox + d.a * dx + d.b * dy, d.oy - d.b * dx + d.a * dy, tag);
-    if (v < 8) {
-      if (v >= 2) shade = 0.12f;
-      continue;
+    int v, tag;
+    if (d.p.mv) {
+      const float fx256 = d.ox256 + d.a256 * dx + d.b256 * dy;
+      if (fx256 < 0.0f || fx256 >= d.lim_xf) continue;
+      const float fy256 = d.oy256 - d.b256 * dx + d.a256 * dy;
+      if (fy256 < 0.0f || fy256 >= d.lim_yf) continue;
+      const int fx8 = (int)fx256, fy8 = (int)fy256;
+      const int s = d.p.stride, idx = (fy8 >> 8) * s + (fx8 >> 8);
+      const uint8_t *mv = d.p.mv + idx;
+      const int m00 = mv[0], m10 = mv[1], m01 = mv[s], m11 = mv[s + 1];
+      if ((m00 | m10 | m01 | m11) == 0) continue;
+      const int ax = fx8 & 255, ay = fy8 & 255, iax = 256 - ax, iay = 256 - ay;
+      const int c00 = iax * iay * m00, c10 = ax * iay * m10, c01 = iax * ay * m01, c11 = ax * ay * m11;
+      v = (c00 + c10 + c01 + c11) >> 16;
+      if (v < 8) {
+        if (v >= 2) shade = 0.12f;
+        continue;
+      }
+      const int q = c00 >= c10 && c00 >= c01 && c00 >= c11 ? 0 : c10 >= c01 && c10 >= c11 ? 1 : c01 >= c11 ? s : s + 1;
+      tag = d.p.mt[idx + q] & 3;
+    } else {
+      if (dx * dx + dy * dy > d.r2) continue;
+      v = pills_kf(d, d.ox + d.a * dx + d.b * dy, d.oy - d.b * dx + d.a * dy, tag);
+      if (v < 8) {
+        if (v >= 2) shade = 0.12f;
+        continue;
+      }
     }
-    const float f = v * d.bright * d.mul[tag] * (1 / 128.0f) * shade;
+    const float f = v * d.br_mul[tag] * shade;
     if (v >= 56) {
       hue = d.hue[tag];
       return edge > 0 ? rmax(ev, f * (1 - edge * (1 / 80.0f))) : f;
@@ -533,11 +594,18 @@ static inline float pills_at(float su, float sw, int &hue, float &shade) {
 }
 
 static void pills_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   // the warp at 60% (a field of small capsules dissolves under the full scatter), less while a drop twists and bulges
   const float bgs = pills_bgs, wk = 0.6f - 0.25f * rclamp01(W.drop_env);
-  for (int j = j0; j <= j1; j++)
+  for (int j = j0; j <= j1; j++) {
+    const bool grow_j = pills_gh && pills_grow[j];
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID;
       float bv, su, sw;
       int bh, ph = 0;
@@ -547,11 +615,12 @@ static void pills_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       su = u + (su - u) * wk, sw = w + (sw - w) * wk;
       float shade, pv = pills_at(su, sw, ph, shade);  // (no kick ghosts: a field of capsules turns to mush with them)
       bv *= shade;
-      if (pills_gv && pills_grow[j]) {
+      if (grow_j) {
         const int gr = pills_gv[k];
         if (gr >= 90 || (gr > pv && gr > 36)) pv = rmax(pv, gr), ph = pills_gh[k];  // (bright ones, flashes: in front)
       }
       put(v, h, k, bv, bh, pv, ph);
     }
+  }
 }
 static const Scene scene_pills = {"pills", pills_enter, pills_step, pills_render};

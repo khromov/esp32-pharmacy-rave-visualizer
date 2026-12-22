@@ -55,10 +55,20 @@ static void ecg_step(float dt) {
   ec_headi = (int)ec_head, ec_gh = (int)(ec_t * 20);
 }
 static void ecg_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
+  static const uint8_t ec_gi[LG] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0};
   const float glow = 1.5f + 1.5f * A.BASS;  // (the trace's glow widens with the bass)
-  for (int j = j0; j <= j1; j++)
+  for (int j = j0; j <= j1; j++) {
+    const bool gj = ((j + 2) % 11 == 0);
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       float bv, su, sw;
       int bh;
       bg_at(k, i, j, bv, bh);
@@ -67,19 +77,21 @@ static void ecg_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       const float y = sw - EC_BASE;
       float out = 0;
       if ((unsigned)c < LG) {
-        const int age = ((ec_headi - c) % LG + LG) % LG;  // columns since it was written
-        if (age < LG - 4) {                               // (4 columns ahead of the head: erased)
+        int age = ec_headi - c;  // columns since it was written
+        if (age < 0) age += LG;
+        if (age < LG - 4) {      // (4 columns ahead of the head: erased)
           const float y0 = -ec_hi[c] * EC_AMP - 0.5f, y1 = -ec_lo[c] * EC_AMP + 0.5f;  // (up is negative)
-          const float dd = y < y0 ? y0 - y : y > y1 ? y - y1 : 0, a = 1 - 0.82f * age / (float)LG;
+          const float dd = y < y0 ? y0 - y : y > y1 ? y - y1 : 0, a = 1.0f - age * (0.82f / LG);
           if (dd < 0.5f) out = 255 * a;
           else if (dd < glow) out = 90 * a;
           if (age == 0) out = rmin(255, out * 1.3f + 40 * (dd < 2.5f));
         }
       }
-      const bool grid = ((i + 3) % 11 == 0) || ((j + 2) % 11 == 0);
+      const bool grid = gj || ec_gi[i];
       const float back = rmax(bv * 0.4f, grid ? 16.0f : 0.0f);
       v[k] = clamp8(rmax(out, back)), h[k] = (uint8_t)(out > back ? i * 4 + ec_gh : bh);
     }
+  }
   // The tempo above: a heart that beats with the kick, the digits; "BPM" under the trace
   const int top_y = 7;
   bits_draw(v, h, HEART7, 7, 7, 17, top_y, 1, clamp8(150 + 105 * A.K), 240, j0, j1);

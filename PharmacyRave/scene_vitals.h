@@ -210,6 +210,11 @@ static void vitals_step(float dt) {
   vt_bgk = vt_shock < 0.6f ? 0.3f : 0.42f - 0.27f * vt_dead + 0.3f * vt_charge + 0.2f * vt_race;
 }
 static void vitals_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   const float sh = vt_shock, kick = A.K, bgk = vt_bgk;
   const float glow = 1.4f + 1.6f * vt_bass + 1.5f * kick + 2 * vt_jolt, fglow = glow + 1.2f * vt_dead;
   const float iglow = 0.35f / glow, ifglow = 0.35f / fglow, tpulse = 0.72f + 0.4f * kick;
@@ -221,6 +226,7 @@ static void vitals_render(uint8_t *v, uint8_t *h, int j0, int j1) {
   for (int j = j0; j <= j1; j++)
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       float bv, su, sw;
       int bh;
       bg_at(k, i, j, bv, bh);

@@ -31,10 +31,12 @@ static float dna_cw[LG];  // each column's share of the background: dim in a cor
 static uint32_t dna_burst;  // slots that have burst during this unzip (a bit each)
 
 static int dna_spn;  // the next spark to (re)use: round the ring, the oldest first
+static bool dna_sp_any;
 static void dna_spark(float x, float y, float vx, float vy, float life, uint8_t hue, uint8_t big) {
   if (!dna_sp) return;  // (no memory: no sparks)
   dna_sp[dna_spn] = {x, y, vx, vy, 1, 1 / life, hue, big};
   dna_spn = (dna_spn + 1) % DNA_NP;
+  dna_sp_any = true;
 }
 // Slot n's rung on the panel now (LED units from the middle, as the turn and the zoom have it): its two ends' x
 static void dna_rung(int n, float &x0, float &x1) {
@@ -55,6 +57,7 @@ static void dna_burst_slot(int n) {  // a rung bursts into sparks along its leng
 static void dna_enter() {
   if (!dna_sp) dna_sp = (DnaSpark *)rave_alloc(DNA_NP * sizeof(DnaSpark));
   for (int n = 0; dna_sp && n < DNA_NP; n++) dna_sp[n].life = 0;
+  dna_sp_any = false;
   dna_spin = 8, dna_zt = -1, dna_gap = 0, dna_punch = 0;
 }
 static void dna_step(float dt) {
@@ -126,20 +129,32 @@ static void dna_step(float dt) {
       dna_spark(x1, y, (x1 < 0 ? -1 : 1) * (30 + 40 * rrandf()), (rrandf() - 0.5f) * 20, 0.5f, dna_rh[n] + 24, 1);
     }
   }
-  const float drag = expf(-dt / 0.6f);
-  for (int n = 0; dna_sp && n < DNA_NP; n++) {
-    DnaSpark &s = dna_sp[n];
-    if (s.life <= 0) continue;
-    s.x += s.vx * dt, s.y += s.vy * dt, s.vx *= drag, s.vy = s.vy * drag + 30 * dt, s.life -= s.fade * dt;
-    if (s.x * s.x + s.y * s.y > 34 * 34) s.life = 0;
+  if (dna_sp && dna_sp_any) {
+    const float drag = expf(-dt / 0.6f);
+    bool any = false;
+    for (int n = 0; n < DNA_NP; n++) {
+      DnaSpark &s = dna_sp[n];
+      if (s.life <= 0) continue;
+      s.x += s.vx * dt, s.y += s.vy * dt, s.vx *= drag, s.vy = s.vy * drag + 30 * dt, s.life -= s.fade * dt;
+      if (s.x * s.x + s.y * s.y > 34 * 34) s.life = 0;
+      else if (s.life > 0) any = true;
+    }
+    dna_sp_any = any;
   }
 }
 
 static void dna_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   const float iz = dna_iz, yo = dna_yo, gap = dna_gap, fork = dna_fork, split = W.split, bb = dna_bb;
+  const bool gap_on = gap > 0.05f, do_split = split > 0.4f;
   for (int j = j0; j <= j1; j++)
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID;
       float bv, su, sw;
       int bh;
@@ -152,7 +167,7 @@ static void dna_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       int mv = 0, mt = 0, gv = 0, gt = 0, gs = 0;
       float Y = my + yo - 0.5f;
       Y = Y - DNA_KF_PITCH * rfloor(Y * (1.0f / DNA_KF_PITCH)) + 0.5f;  // (rows modulo the pitch)
-      const float g = gap > 0.05f ? gap * rclamp01((fork - my) * 0.1f) : 0;
+      const float g = gap_on ? gap * rclamp01((fork - my) * 0.1f) : 0.0f;
       if (g > 0.01f) {  // unzipped above the fork: strand 0 (with its bases) pulled left, strand 1 right
         int a1, t1;
         open = g * (1 / DNA_GAP);
@@ -160,7 +175,7 @@ static void dna_render(uint8_t *v, uint8_t *h, int j0, int j1) {
         kf_at(dna_p1, mx - g + DNA_KF_CX, Y, a1, t1);
         if (a1 > mv) mv = a1, mt = t1;
       } else kf_at(dna_p, mx + DNA_KF_CX, Y, mv, mt);
-      if (split > 0.4f && mv < 40 && g <= 0.01f) {  // the kick's ghosts
+      if (do_split && mv < 40 && g <= 0.01f) {  // the kick's ghosts
         int a, t;
         kf_at(dna_p, mx - split + DNA_KF_CX, Y, a, t);
         if (a > 30) gv = a, gt = t, gs = -1;
@@ -169,26 +184,33 @@ static void dna_render(uint8_t *v, uint8_t *h, int j0, int j1) {
           if (a > 30) gv = a, gt = t, gs = 1;
         }
       }
+      if (!mv && !gv) {
+        v[k] = clamp8(bv), h[k] = (uint8_t)bh;
+        continue;
+      }
       float fv = 0;
       int fh = 0;
-      const int cls = mt >> 6, sub = (mt >> 5) & 1, lo = mt & 31;
       int n = rfloor(my * 0.25f + 8.5f);
       n = n < 0 ? 0 : n >= DNA_NS ? DNA_NS - 1 : n;
-      if (cls == 2) {  // a rung: lit from its middle out as far as its bands are loud, its peak, dim beyond
-        const float q = lo * (1 / 31.0f), l = dna_lit[n], dp = q - dna_pk[n];
-        float rg = q <= l ? dna_rg[n] : 0.38f;
-        if (dp < 0.08f && dp > -0.08f && dna_pk[n] > 0.1f) rg = rmax(rg, 1.3f);
-        fv = mv * (rg + (1.1f - rg) * open), fh = dna_rh[n] + sub * 24;  // (unzipped: the bases bare, lit)
-      } else if (cls == 1) {  // a backbone: the back fades, the kick makes it glow
-        fv = mv * (0.5f + lo * (0.5f / 31)) * (bb + dna_wv[n]), fh = (sub ? dna_sh1 : dna_sh0) + (31 - lo);
-      } else if (cls == 3) {  // a bead: as bright as its rung
-        fv = mv * (0.35f + lo * (0.65f / 31)) * dna_bg[n] * (0.7f + 0.3f * bb), fh = dna_rh[n] + 128;
+      if (mv) {
+        const int cls = mt >> 6, sub = (mt >> 5) & 1, lo = mt & 31;
+        if (cls == 2) {  // a rung: lit from its middle out as far as its bands are loud, its peak, dim beyond
+          const float q = lo * (1 / 31.0f), l = dna_lit[n], dp = q - dna_pk[n];
+          float rg = q <= l ? dna_rg[n] : 0.38f;
+          if (dp < 0.08f && dp > -0.08f && dna_pk[n] > 0.1f) rg = rmax(rg, 1.3f);
+          fv = mv * (rg + (1.1f - rg) * open), fh = dna_rh[n] + sub * 24;  // (unzipped: the bases bare, lit)
+        } else if (cls == 1) {  // a backbone: the back fades, the kick makes it glow
+          fv = mv * (0.5f + lo * (0.5f / 31)) * (bb + dna_wv[n]), fh = (sub ? dna_sh1 : dna_sh0) + (31 - lo);
+        } else if (cls == 3) {  // a bead: as bright as its rung
+          fv = mv * (0.35f + lo * (0.65f / 31)) * dna_bg[n] * (0.7f + 0.3f * bb), fh = dna_rh[n] + 128;
+        }
       }
       if (gv && fv < 30) fv = gv * 0.7f, fh = (gt >> 6 == 2 ? dna_rh[n] : dna_sh0) + gs * 70;
       put(v, h, k, bv, bh, fv, fh);
     }
   // The sparks: little plus signs (a pharmacy's), then dots
-  for (int s = 0; dna_sp && s < DNA_NP; s++) {
+  if (dna_sp && dna_sp_any)
+    for (int s = 0; s < DNA_NP; s++) {
     const DnaSpark &p = dna_sp[s];
     if (p.life <= 0) continue;
     const int ci = rfloor(p.x + LMID), cj = rfloor(p.y + LMID);

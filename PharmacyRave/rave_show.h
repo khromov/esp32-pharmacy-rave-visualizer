@@ -3,8 +3,8 @@
 #pragma once
 #include "rave.h"
 
-static uint8_t val[LN], hue[LN];                 // what the LEDs show: brightness, hue (before the cycling hue)
-static uint8_t sva[LN], sha[LN], svb[LN], shb[LN];  // the scene on screen, the one coming
+static uint8_t val[LN], hue[LN];  // what the LEDs show: brightness, hue (before the cycling hue)
+static uint8_t svb[LN], shb[LN];  // the scene coming during a dissolve
 static int show_scene, show_to = -1, show_beats;
 static float show_trans, show_age;  // (ghue, flash: rave.h, so the scenes can read them)
 static bool show_auto = true, show_entered;
@@ -26,7 +26,8 @@ static void show_go(int s) {
 static void show_next() {  // the one after what is on, or coming
   show_go(((show_want >= 0 ? show_want : show_to >= 0 ? show_to : show_scene) + 1) % SCENE_N);
 }
-static void show_step(float dt) {
+static inline bool show_need_bg() { return show_to >= 0 || !SCENES[show_scene].no_bg; }
+static void show_step_bg(float dt) {
   if (show_to >= 0 && show_trans >= 1) {
     show_scene = show_to, show_to = -1, show_age = 0, show_beats = 0;
     const int s = show_want;
@@ -45,24 +46,29 @@ static void show_step(float dt) {
   // gathering) pays off in that scene's own drop
   if (show_auto && show_to < 0 && ((show_beats >= 16 && show_age > 8) || show_age > 30))
     show_next();
-  bg_step(dt);
-  warp_step(dt);
   if (!show_entered) SCENES[show_scene].enter(), show_entered = true;
+  bg_step(dt);
+}
+static void show_step_scenes(float dt) {
+  warp_step(dt);
+  kf_pool_reset();
   SCENES[show_scene].step(dt);
   if (show_to >= 0) SCENES[show_to].step(dt), show_trans += dt / 0.5f;
+  show_a_val = val;
+  show_cut = show_to >= 0 ? (show_trans <= 0 ? 0 : show_trans >= 1 ? 256 : (int)(show_trans * 256)) : -1;
 }
-static void show_render(int j0, int j1) {
-  SCENES[show_scene].render(sva, sha, j0, j1);
-  const int k0 = j0 * LG, k1 = (j1 + 1) * LG;
+static void show_step(float dt) {
+  show_step_bg(dt);
+  show_step_scenes(dt);
+}
+static void show_render(int j0, int j1, bool do_bg = true) {
+  if (do_bg && show_need_bg()) bg_fill(j0, j1);
+  SCENES[show_scene].render(val, hue, j0, j1);
   if (show_to >= 0) {
     SCENES[show_to].render(svb, shb, j0, j1);
-    const int cut = (int)(show_trans * 256);
-    for (int k = k0; k < k1; k++) {
-      const bool b = L_n[k] < cut;
-      val[k] = b ? svb[k] : sva[k], hue[k] = b ? shb[k] : sha[k];
-    }
-  } else {
-    memcpy(val + k0, sva + k0, k1 - k0), memcpy(hue + k0, sha + k0, k1 - k0);
+    const int k0 = j0 * LG, k1 = (j1 + 1) * LG, cut = show_cut;
+    for (int k = k0; k < k1; k++)
+      if (L_n[k] < cut) val[k] = svb[k], hue[k] = shb[k];
   }
 }
 static int show_find(const char *name) {

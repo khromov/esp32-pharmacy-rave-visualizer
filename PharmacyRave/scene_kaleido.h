@@ -44,7 +44,7 @@
 static const Keyframes kaleido_kf = {&CROSS_KF[0][0], KF_G, KF_G, CROSS_N};
 static uint16_t *kal_tv;  // the tunnel (KAL_NL × KAL_NA, a ring of rows): brightness × 64 × e^kal_L
 static uint8_t *kal_th;   //   and hue − kal_hoff when written
-static uint8_t *kal_sv, *kal_sh;  // the mandala in the wedge (KAL_NR × KAL_WC): brightness, hue — drawn live
+static uint8_t kal_sv[KAL_WN], kal_sh[KAL_WN];  // the mandala in the wedge (DRAM, 2.7 KB): brightness, hue — drawn live
 static uint8_t *kal_kc;  // the 3D cross folded into the wedge, each keyframe (CROSS_N × KAL_KN: brightness, tag), at
 static uint64_t kal_kok;  //   zoom KAL_KZ — built the first time a keyframe is needed (kal_kok: which are)
 static int kal_kf;        // this frame's keyframe
@@ -108,22 +108,34 @@ static inline float kaleido_plus(float x, float y) {  // the plus-sign distance 
   return rmin(rmax(x, y * (1 / 3.0f)), rmax(x * (1 / 3.0f), y));
 }
 
-static void kaleido_enter() {
+static bool kal_tbl_ok;
+static void kaleido_kf_build(int f);
+static void kaleido_init_tables() {
   if (!kal_tv) {
-    uint8_t *m = (uint8_t *)rave_alloc(KAL_NL * KAL_NA * 3 + LN * 2 + KAL_WN * 2 + CROSS_N * KAL_KN);  // (all of it or none)
+    uint8_t *m = (uint8_t *)rave_alloc(KAL_NL * KAL_NA * 3 + LN * 2 + CROSS_N * KAL_KN);  // (all of it or none)
     if (!m) return;
     kal_tv = (uint16_t *)m, m += KAL_NL * KAL_NA * 2, kal_la = (uint16_t *)m, m += LN * 2;
-    kal_th = m, m += KAL_NL * KAL_NA, kal_sv = m, kal_sh = m + KAL_WN, m += KAL_WN * 2, kal_kc = m, kal_kok = 0;
+    kal_th = m, m += KAL_NL * KAL_NA, kal_kc = m, kal_kok = 0;
     for (int k = 0; k < LN; k++) {
       const float u = k % LG + 0.5f - LMID, w = k / LG + 0.5f - LMID, a = atan2f(u, -w) * (256 / (2 * RPI));
       kal_la[k] = (uint16_t)((int)((a < 0 ? a + 256 : a) * 1024) & 0xFFFF);  // (mod 64 units: the low 16 bits)
     }
   }
-  memset(kal_tv, 0, KAL_NL * KAL_NA * 2), memset(kal_th, 0, KAL_NL * KAL_NA), memset(kal_sv, 0, KAL_WN * 2);
-  for (int i = 0; i < KAL_NL; i++) kal_lr[i] = expf(KAL_L0 + i * KAL_LD);
-  for (int ri = 0; ri < KAL_NR; ri++) kal_iR[ri] = 1 / ((ri + 0.5f) * KAL_DR);
-  for (int q = 0; q < KAL_WC; q++)
-    kal_ws[q] = sinf((q + 0.5f) * (2 * RPI / 256)), kal_wc[q] = cosf((q + 0.5f) * (2 * RPI / 256));
+  if (!kal_tbl_ok) {
+    for (int i = 0; i < KAL_NL; i++) kal_lr[i] = expf(KAL_L0 + i * KAL_LD);
+    for (int ri = 0; ri < KAL_NR; ri++) kal_iR[ri] = 1 / ((ri + 0.5f) * KAL_DR);
+    for (int q = 0; q < KAL_WC; q++)
+      kal_ws[q] = sinf((q + 0.5f) * (2 * RPI / 256)), kal_wc[q] = cosf((q + 0.5f) * (2 * RPI / 256));
+    kal_tbl_ok = true;
+  }
+  if (kal_tv && kal_kok != ((1ull << CROSS_N) - 1))
+    for (int f = 0; f < CROSS_N; f++)
+      if (!(kal_kok >> f & 1)) kaleido_kf_build(f);
+}
+static void kaleido_enter() {
+  kaleido_init_tables();
+  if (!kal_tv) return;
+  memset(kal_tv, 0, KAL_NL * KAL_NA * 2), memset(kal_th, 0, KAL_NL * KAL_NA), memset(kal_sv, 0, KAL_WN), memset(kal_sh, 0, KAL_WN);
   kal_rb = kal_cb = 0, kal_rf = kal_cf = kal_L = 0;
   kal_spin = 1.5f, kal_boom = 0.7f, kal_push = 0, kal_inhale = 0, kal_quiet = 0, kal_seg_t = 0, kal_ww = 32;
   kal_clock = 1;
@@ -385,6 +397,11 @@ static void kaleido_step(float dt) {
 }
 
 static void kaleido_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   if (!kal_tv) {
     for (int j = j0; j <= j1; j++) memset(v + j * LG, 0, LG), memset(h + j * LG, 0, LG);
     return;
@@ -401,6 +418,7 @@ static void kaleido_render(uint8_t *v, uint8_t *h, int j0, int j1) {
     const bool wx = dx > 0.02f || dx < -0.02f;
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float r0 = L_r[k], q = r0 * (1 / LRAD);
       float r = r0, a = kal_la[k] * (1 / 1024.0f);
       if (wx || ws) {
@@ -424,13 +442,17 @@ static void kaleido_render(uint8_t *v, uint8_t *h, int j0, int j1) {
           const int o1 = ly > 0 ? ((li + 1 + rb) & (KAL_NL - 1)) * KAL_NA : o0;
           const float fx = at - x0;
           const int ca = x0 & (KAL_NA - 1), cb = (x0 + 1) & (KAL_NA - 1);
-          const float p00 = kal_tv[o0 + ca] * (1 - fx) * (1 - ly), p01 = kal_tv[o0 + cb] * fx * (1 - ly);
-          const float p10 = kal_tv[o1 + ca] * (1 - fx) * ly, p11 = kal_tv[o1 + cb] * fx * ly;
-          if (p00 >= p01 && p00 >= p10 && p00 >= p11) bh = kal_th[o0 + ca];
-          else if (p01 >= p10 && p01 >= p11) bh = kal_th[o0 + cb];
-          else bh = p10 >= p11 ? kal_th[o1 + ca] : kal_th[o1 + cb];
-          bh += hoff;
-          bv = (p00 + p01 + p10 + p11) * tg * (0.6f + rmin(0.7f, r * (1 / 30.0f)));  // (nearer, brighter)
+          const int v00 = kal_tv[o0 + ca], v01 = kal_tv[o0 + cb], v10 = kal_tv[o1 + ca], v11 = kal_tv[o1 + cb];
+          if (v00 | v01 | v10 | v11) {
+            const float ifx = 1.0f - fx, ily = 1.0f - ly;
+            const float p00 = v00 * ifx * ily, p01 = v01 * fx * ily;
+            const float p10 = v10 * ifx * ly, p11 = v11 * fx * ly;
+            if (p00 >= p01 && p00 >= p10 && p00 >= p11) bh = kal_th[o0 + ca];
+            else if (p01 >= p10 && p01 >= p11) bh = kal_th[o0 + cb];
+            else bh = p10 >= p11 ? kal_th[o1 + ca] : kal_th[o1 + cb];
+            bh += hoff;
+            bv = (p00 + p01 + p10 + p11) * tg * (0.6f + rmin(0.7f, r * (1 / 30.0f)));  // (nearer, brighter)
+          }
         }
       }
       // the mandala, live: this LED's place in the wedge (rows 0.8 LED apart, the nearest column)
@@ -454,4 +476,4 @@ static void kaleido_render(uint8_t *v, uint8_t *h, int j0, int j1) {
     }
   }
 }
-static const Scene scene_kaleido = {"kaleido", kaleido_enter, kaleido_step, kaleido_render};
+static const Scene scene_kaleido = {"kaleido", kaleido_enter, kaleido_step, kaleido_render, true};  // (no background of the show's)

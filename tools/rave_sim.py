@@ -62,6 +62,15 @@ def make_track(path, sr=44100):
     print("written", path, "(32 s, 128 BPM: intro 0-6, groove 6-14, breakdown 14-18, drop 18-30)")
 
 
+def make_bench(path, wav):
+    """The track as build.sh --bench puts it in flash: mono, 16 bits, 22 050 Hz, at the level a microphone hears (-30 dB)"""
+    import wave
+    with wave.open(wav) as w:
+        x = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, w.getnchannels()).mean(axis=1)
+        t = np.arange(int(len(x) * 22050 / w.getframerate())) * (w.getframerate() / 22050)
+    (np.interp(t, np.arange(len(x)), x) * 10 ** (-30 / 20)).astype("<i2").tofile(path)
+
+
 def build(solo):
     exe = os.path.join(ROOT, "build", "rave", f"rave_sim_{solo}" if solo else "rave_sim")
     os.makedirs(os.path.dirname(exe), exist_ok=True)
@@ -78,6 +87,7 @@ def build(solo):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--make-track", metavar="WAV")
+    ap.add_argument("--make-bench", metavar="RAW", help="the track for build.sh --bench")
     ap.add_argument("--wav", default=os.path.join(ROOT, "build", "rave", "track.wav"))
     ap.add_argument("--scene", choices=IDS, metavar="NAME", help="that scene alone, held; without it — the whole show switching")
     ap.add_argument("--solo", choices=IDS, metavar="NAME", help="build only this scene (implies --scene)")
@@ -95,6 +105,8 @@ def main():
         return make_track(a.make_track)
     if not os.path.exists(a.wav):
         make_track(a.wav)
+    if a.make_bench:
+        return make_bench(a.make_bench, a.wav)
     scene = a.solo or a.scene
     exe = build(a.solo)
     out = os.path.splitext(a.sheet)[0] + "_frames"

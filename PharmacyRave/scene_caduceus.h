@@ -20,9 +20,15 @@ static void cad_step(float dt) {
   cd_fg = 0.65f + 0.35f * rclamp01(A.E * 1.4f + A.K);
 }
 static void cad_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   for (int j = j0; j <= j1; j++)
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID;
       float bv;
       int bh, mv, mt, gv, gt, gs;

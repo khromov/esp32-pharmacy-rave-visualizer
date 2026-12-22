@@ -26,7 +26,9 @@ static float heart_drop, heart_drop_t, heart_od, heart_ring_r, heart_ring_a;
 static float heart_pf[HEART_PULSES], heart_pamp[HEART_PULSES], heart_tail, heart_itail;
 static HeartDrop heart_drops[HEART_DROPS];
 static uint8_t *heart_spl;  // the spray, fading: brightness, hue per LED (PSRAM)
+static bool heart_spl_on, heart_drops_on;
 static uint8_t heart_lut[256];
+static uint8_t heart_ves_mask[LN / 8 + 1];  // DRAM bitmask of non-empty HEART_VES LEDs (skips ~75% flash reads)
 // What render reads (set once a frame in step)
 static KfPair heart_pa;
 static float heart_iz, heart_rc, heart_rs, heart_fg, heart_bgk, heart_pocket, heart_bulge, heart_split;
@@ -41,26 +43,14 @@ static inline float heart_alpha(float x, float tau) {  // a pulse shape: 0 at 0,
   const float q = x / tau, a = q * expf(1 - q);
   return a * a;
 }
-static KfPair heart_pair(int a, int b, float bl) {  // kf_pair for any two frames (rave.h's takes neighbours)
-  const size_t sz = (size_t)KF_HEART.w * KF_HEART.h * 2;
-  KfPair p = kf_pair(KF_HEART, a);  // (its bounding box: a and a + 1 …)
-  p.f1 = KF_HEART.data + b * sz, p.bl = bl;
-  for (int y = 0; y < p.h; y++)  // (… and b)
-    for (int x = 0, o = y * p.w * 2; x < p.w; x++, o += 2)
-      if (p.f1[o]) {
-        if (x < p.x0) p.x0 = x;
-        if (x > p.x1) p.x1 = x;
-        if (y < p.y0) p.y0 = y;
-        if (y > p.y1) p.y1 = y;
-      }
-  return p;
-}
+static KfPair heart_pair(int a, int b, float bl) { return kf_pair_ab(KF_HEART, a, b, bl); }
 static void heart_burst(int n, float speed, float r0) {
   for (int m = 0; m < HEART_DROPS && n > 0; m++) {
     HeartDrop &d = heart_drops[m];
     if (d.life > 0) continue;
     const float a = rrandf() * 2 * RPI, c = cosf(a), s = sinf(a), sp = speed * (0.55f + 0.7f * rrandf());
     d = {r0 * c, r0 * s + HEART_OY, sp * c, sp * s - 8, 0.7f + 0.3f * rrandf(), (uint8_t)(heart_fh + 108 + (int)(rrand() % 40))};
+    heart_drops_on = true;
     n--;
   }
 }
@@ -74,10 +64,20 @@ static void heart_pump(float s, float dub) {
   heart_flush = rmax(heart_flush, rmin(1.2f, s)), heart_fr = 0;
   heart_side = -heart_side, heart_swv += heart_side * 1.6f * s;
 }
+static bool heart_lut_ok;
+static void heart_init_tables() {
+  if (heart_lut_ok) return;
+  for (int x = 0; x < 256; x++) heart_lut[x] = clamp8(255 * powf(x / 255.0f, 0.9f));
+  memset(heart_ves_mask, 0, sizeof heart_ves_mask);
+  for (int k = 0; k < LN; k++)
+    if (HEART_VES[k * 3]) heart_ves_mask[k >> 3] |= (uint8_t)(1u << (k & 7));
+  heart_lut_ok = true;
+}
 static void heart_enter() {
   if (!heart_spl) heart_spl = (uint8_t *)rave_alloc(LN * 2);
   if (heart_spl) memset(heart_spl, 0, LN * 2);
-  for (int x = 0; x < 256; x++) heart_lut[x] = clamp8(255 * powf(x / 255.0f, 0.9f));
+  heart_spl_on = false, heart_drops_on = false;
+  heart_init_tables();
   for (int n = 0; n < HEART_PULSES; n++) heart_pamp[n] = 0, heart_pf[n] = 99;
   for (auto &d : heart_drops) d.life = 0;
   heart_quiet = heart_tension = heart_drop = heart_od = heart_flush = heart_ring_a = 0;
@@ -185,25 +185,34 @@ static void heart_step(float dt) {
   if (heart_ring_a > 0.02f) heart_ring_r += dt * 85, heart_ring_a *= expf(-dt / 0.5f);
   if (heart_ring_r > 44) heart_ring_a = 0;
   if (heart_spl) {
-    const int keep = (int)(256 * expf(-dt / 0.12f));
-    for (int k = 0; k < LN; k++) heart_spl[k * 2] = heart_spl[k * 2] * keep >> 8;
-    const float drag = expf(-dt / 0.7f);
-    for (auto &d : heart_drops) {
-      if (d.life <= 0) continue;
-      d.x += d.vx * dt, d.y += d.vy * dt, d.vx *= drag, d.vy = d.vy * drag + 30 * dt, d.life -= dt / 1.3f;
-      const int i = rfloor(d.x + LMID), j = rfloor(d.y + LMID);
-      if ((unsigned)i >= LG || (unsigned)j >= LG || d.life <= 0) {  // (off the glass: gone)
-        d.life = 0;
-        continue;
+    if (heart_spl_on) {
+      const int keep = (int)(256 * expf(-dt / 0.12f));
+      uint8_t any = 0;
+      for (int k = 0; k < LN; k++) any |= (heart_spl[k * 2] = heart_spl[k * 2] * keep >> 8);
+      heart_spl_on = any != 0;
+    }
+    if (heart_drops_on) {
+      const float drag = expf(-dt / 0.7f);
+      bool any_d = false;
+      for (auto &d : heart_drops) {
+        if (d.life <= 0) continue;
+        d.x += d.vx * dt, d.y += d.vy * dt, d.vx *= drag, d.vy = d.vy * drag + 30 * dt, d.life -= dt / 1.3f;
+        const int i = rfloor(d.x + LMID), j = rfloor(d.y + LMID);
+        if ((unsigned)i >= LG || (unsigned)j >= LG || d.life <= 0) {  // (off the glass: gone)
+          d.life = 0;
+          continue;
+        }
+        any_d = true, heart_spl_on = true;
+        const uint8_t b = clamp8(130 + 125 * d.life), b2 = b * 5 >> 3;  // a droplet: a little plus sign
+        const int k = j * LG + i;
+        if (heart_spl[k * 2] < b) heart_spl[k * 2] = b, heart_spl[k * 2 + 1] = d.h;
+        if (d.life > 0.45f) {
+          const int nb[4] = {i > 0 ? k - 1 : k, i < LG - 1 ? k + 1 : k, j > 0 ? k - LG : k, j < LG - 1 ? k + LG : k};
+          for (int q : nb)
+            if (heart_spl[q * 2] < b2) heart_spl[q * 2] = b2, heart_spl[q * 2 + 1] = d.h;
+        }
       }
-      const uint8_t b = clamp8(130 + 125 * d.life), b2 = b * 5 >> 3;  // a droplet: a little plus sign
-      const int k = j * LG + i;
-      if (heart_spl[k * 2] < b) heart_spl[k * 2] = b, heart_spl[k * 2 + 1] = d.h;
-      if (d.life > 0.45f) {
-        const int nb[4] = {i > 0 ? k - 1 : k, i < LG - 1 ? k + 1 : k, j > 0 ? k - LG : k, j < LG - 1 ? k + LG : k};
-        for (int q : nb)
-          if (heart_spl[q * 2] < b2) heart_spl[q * 2] = b2, heart_spl[q * 2 + 1] = d.h;
-      }
+      heart_drops_on = any_d;
     }
   }
 }
@@ -212,28 +221,39 @@ static void heart_step(float dt) {
 // the bulge is the pump's swell, not the kick's (the heart squeezes on the kick, then swells)
 static inline void heart_warp(int k, int j, float u, float w, float &su, float &sw) {
   float x = u + W.roff[j] - W.slice[j] * W.glitch * 0.3f, y = w;  // (the glitch a little tamer on the heart)
-  const float q = L_r[k] * (1 / LRAD);
-  if (heart_bulge > 0.01f) {
-    const float f = 1 - heart_bulge * rmax(0, 1 - q * q);
-    x *= f, y *= f;
-  }
-  if (W.twist > 0.2f) {  // (a third of the shared twist: only a drop's shows)
-    const float th = W.twist * rmax(0, 1 - q) * (0.3f * RPI), c = rcos(th), s = rsin(th), nx = x * c - y * s;
-    y = x * s + y * c, x = nx;
-  }
-  if (W.scatter > 0.05f) {
-    const float sc = W.scatter * (0.45f / 128);
-    x += (L_n[k] - 128) * sc, y += (L_n2[k] - 128) * sc;
+  if (heart_bulge > 0.01f || W.twist > 0.2f || (W.flags & 4)) {
+    const float q = L_r[k] * (1.0f / LRAD);
+    if (heart_bulge > 0.01f) {
+      const float f = 1.0f - heart_bulge * (1.0f - q * q);
+      x *= f, y *= f;
+    }
+    if (W.twist > 0.2f) {  // (a third of the shared twist: only a drop's shows)
+      const int idx = (int)(W.twist * 153.6f * (1.0f - q)) & 1023;
+      const float s = SIN_T[idx], c = SIN_T[idx + 256], nx = x * c - y * s;
+      y = x * s + y * c, x = nx;
+    }
+    if (W.flags & 4) {
+      const float sc = W.sc_k * 0.45f;
+      x += (L_n[k] - 128) * sc, y += (L_n2[k] - 128) * sc;
+    }
   }
   su = x, sw = y;
 }
 
 static void heart_render(uint8_t *v, uint8_t *h, int j0, int j1) {
+  bool d_on;
+  int d_lo;
+  unsigned d_len;
+  dissolve_range(v, d_on, d_lo, d_len);
+  if (!d_len) return;
   const float fcx = KF_HEART.w * 0.5f, fcy = KF_HEART.h * 0.5f, iz = heart_iz, rc = heart_rc, rs = heart_rs;
   const float gx = heart_gside * heart_split * iz;
+  const bool do_ghost = heart_split > 0.4f, do_ring = heart_ring_a > 0.02f, do_spl = heart_spl && heart_spl_on;
+  const bool do_rb = heart_rainbow > 0.02f;
   for (int j = j0; j <= j1; j++)
     for (int i = row_i0[j]; i <= row_i1[j]; i++) {
       const int k = j * LG + i;
+      if (d_on && (unsigned)(L_n[k] - d_lo) >= d_len) continue;
       const float u = i + 0.5f - LMID, w = j + 0.5f - LMID, r = L_r[k];
       float bv;
       int bh;
@@ -241,8 +261,8 @@ static void heart_render(uint8_t *v, uint8_t *h, int j0, int j1) {
       float ov = bv * heart_bgk * rclamp01(0.2f + (r - heart_pocket) * 0.1f);  // (dark about the heart)
       int oh = bh;
       // The arteries: a dim glow in the core, the pulses lighting the core and its halo (the vessel swells as it passes)
-      const uint8_t *ve = HEART_VES + k * 3;
-      if (ve[0]) {
+      if (heart_ves_mask[k >> 3] & (1u << (k & 7))) {
+        const uint8_t *ve = HEART_VES + k * 3;
         const float path = ve[1] * 0.25f, cov = ve[0] * (1 / 255.0f);
         const bool core = ve[0] > 150;
         float g = 0;  // the pulses: a bolus at the front (it swells the vessel into its halo), a glowing tail in the core
@@ -272,23 +292,28 @@ static void heart_render(uint8_t *v, uint8_t *h, int j0, int j1) {
         else if ((mt & 7) == 6) fv = rmax(fv * 1.7f, 110);          // (the coronary arteries: bright threads)
         const float e = r - heart_fr;               // the flush sweeping out from the middle
         if (e > -7 && e < 0) fv *= 1 + 0.6f * heart_flush, fh += (int)(36 * heart_flush);
-        if (heart_rainbow > 0.02f) fh += (int)(heart_rainbow * (r * 3.5f - heart_rb_ph));  // (the drop: rainbow rings out)
-      } else if (heart_split > 0.4f) {              // a ghost split off by the kick, in another hue
+        if (do_rb) fh += (int)(heart_rainbow * (r * 3.5f - heart_rb_ph));  // (the drop: rainbow rings out)
+      } else if (do_ghost) {                        // a ghost split off by the kick, in another hue
         int gv, gt;
         kf_at(heart_pa, X - gx, Y, gv, gt);
         if (gv > 30) fv = gv * 0.55f, fh = heart_fh + HEART_PART_H[gt & 7] + heart_gside * 75;
       }
-      const float al = rclamp01(fv * (1 / 22.0f));
-      ov = rmax(fv, ov * (1 - al));
-      if (al > 0.5f) oh = fh;
-      if (heart_ring_a > 0.02f) {  // the drop's shock ring, over the heart
+      if (fv > 0.0f) {
+        if (fv >= 22.0f) ov = fv, oh = fh;
+        else {
+          const float al = fv * (1.0f / 22.0f);
+          ov = rmax(fv, ov * (1.0f - al));
+          if (fv > 11.0f) oh = fh;
+        }
+      }
+      if (do_ring) {  // the drop's shock ring, over the heart
         const float e = r - heart_ring_r;
         if (e > -2.5f && e < 2.5f) {
           const float rv = 255 * heart_ring_a * (1 - (e < 0 ? -e : e) * (1 / 2.5f));
           if (rv > ov * 0.8f) ov = rmax(ov, rv), oh = heart_fh + 128 + (int)(r * 4);
         }
       }
-      if (heart_spl) {  // the spray, in front of everything
+      if (do_spl) {  // the spray, in front of everything
         const int sv = heart_spl[k * 2];
         if (sv > ov * 0.7f) ov = rmax(ov, sv), oh = heart_spl[k * 2 + 1];
       }
