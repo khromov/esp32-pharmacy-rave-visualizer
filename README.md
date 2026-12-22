@@ -1,10 +1,8 @@
 # Pharmacy Rave Visualizer
 
-A pharmacy sign that went to a rave. It listens to your music and dances to the beat.
+Pharmacy rave visualizer for the [Waveshare ESP32-S3-Touch-AMOLED-1.43C](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.43C). Reacts to music via the microphone. Tap the screen to change scenes.
 
 ![All eleven scenes, one after another](scenes.gif)
-
-It runs on the [Waveshare ESP32-S3-Touch-AMOLED-1.43C](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.43C), a small round screen with microphones. Play some music near it. Tap the screen for the next scene.
 
 ## Install
 
