@@ -1,0 +1,17 @@
+Halo, ESP32-S3-Touch-AMOLED-1.43C: starting the microphones again after halo_mic_end() left a parked audio task behind
+each time (4 KB of internal memory) — only the 2.06 woke the one it had. PopkaStudio v3.7 (678f361).
+
+--- a/lib/Halo/src/ports/s3_amoled175/halo_audio.cpp
++++ b/lib/Halo/src/ports/s3_amoled175/halo_audio.cpp
+@@ -329,6 +329,11 @@
+   if (at) xTaskNotifyGive(at);
+   else if (xTaskCreatePinnedToCoreWithCaps(audio_task, "halo_audio", 3072, nullptr, 5, &at, 0, MALLOC_CAP_SPIRAM) != pdPASS)
+     at = nullptr, task_up = false, LOG("audio: no room for its task\n");
++#elif defined(HALO_AUDIO_PARK)  // (parked, not deleted — audio_task: wake it, or each microphone start leaves one behind)
++  static TaskHandle_t at;
++  if (at) xTaskNotifyGive(at);
++  else if (xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, &at, 0) != pdPASS)
++    at = nullptr, task_up = false, LOG("audio: no room for its task\n");
+ #else
+   xTaskCreatePinnedToCore(audio_task, "halo_audio", 3072, nullptr, 5, nullptr, 0);
+ #endif

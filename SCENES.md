@@ -55,6 +55,13 @@ static const Scene scene_dna = {"dna", dna_enter, dna_step, dna_render};
 and the bottom half on the other at the same time. Text and sprites: clip to `j0..j1` (`text_draw`, `bits_draw` take
 them).
 
+During a dissolve both scenes render, but each LED shows only one of them. `dissolve_range(v, on, lo, len)` tells which:
+with `on`, skip LED `k` unless `(unsigned)(L_n[k] - lo) < len` (see `scene_cross.h`). A scene that doesn't is still right,
+only slower.
+
+A scene that never calls `bg_at` says so with a last `true` (`{"kaleido", …, kaleido_render, true}`): the background isn't
+drawn for it then.
+
 ## What the music is doing: `A` (fresh each frame)
 
 - `A.lvl[32]` — each band 0..1 (60 Hz … 10 kHz, log), automatic gain: the loudest band near 1.
@@ -86,18 +93,28 @@ Full color cycling: use hue offsets generously (tags in keyframes, per-part tone
 size=66, M=None, tag_fn=None)` → `(brightness[size,size], tag[size,size])`; `write_keyframes(path, "KF_DNA", frames)`
 writes a header with `static const Keyframes KF_DNA`; `sheet(frames, path)` makes a contact sheet. Write your own
 `tools/rave_model_<name>.py` that imports it (`sys.path` the tools folder) and writes `PharmacyRave/models_<name>.h`.
-On the board: `KfPair p = kf_pair(KF_DNA, frame)` once a frame in `step`, `kf_at(p, X, Y, v, tag)` per LED, or
+On the board: `KfPair p = kf_pair(KF_DNA, frame)` once a frame in `step` (not in `enter` or `render`), `kf_at(p, X, Y, v, tag)` per LED, or
 `motif_at(p, zoom, k, j, u, w, ...)` for a panel-filling motif. Sprites smaller than the panel (e.g. 24 × 24 pills) are
 fine: sample them at your own positions and scales. Run it with `python3` (numpy, Pillow).
 
+`kf_pair` blends the two frames into a pool in fast memory, for this frame only: 11 200 LEDs (`KF_POOL_CAP`) for everything
+on screen, two scenes in a dissolve included — a full 66 × 66 picture takes up to 4 624 of them. What doesn't fit isn't drawn.
+Add your keyframes to the `kf_precache` list in `setup()` (`PharmacyRave.ino`), so that the first look at them doesn't cost
+a frame; tables that never change go into a `<name>_init_tables()` called there too. There is room for 360 frames in 12 sets
+(`KF_BOX_CAP`, `kf_bsets`); 305 frames in 8 sets are taken, and frames past that are searched for their edges every time.
+
 ## Budgets (the board is an ESP32-S3 at 240 MHz)
 
-- **CPU** (measured on the board with `bench`, cycles per LED): `bg_at` 110–140, `warp_uv` 50–65, `kf_at` ~90,
-  `motif_at` ~200, the show's compose 60–110; the cross's whole render ~450, the busiest scenes ~500. Each core renders
-  ~1 700 LEDs a frame, so ~500 cycles per LED is ~3.5 ms per core — about the most a scene should take. Desktop timings
+- **60 fps**: the panel wants a frame every 16.7 ms and sending it takes ~10, so everything before that (`update` in the
+  log's fps line) has ~7 ms, dissolves included. Under 5.6 ms the CPU slows to 80 MHz while the frame is sent, which saves
+  a tenth of the board's power: stay below it.
+- **CPU** (measured on the board with `bench`, cycles per LED): the background 35–65 (drawn once
+  for the frame: `bg_at` only reads it), `warp_uv` ~31, `kf_at` 60–70, `motif_at` 100–120, the show's compose 31–49; the cross's
+  whole render ~175, the busiest scenes 340–470. Each core renders
+  ~1 700 LEDs a frame. Desktop timings
   compared with the cross are a fair guide; absolute desktop estimates came out ~4× too low. **No libm in per-LED loops** — `sinf/cosf/expf/powf/atan2f/sqrtf/fmodf` cost hundreds of cycles: use `rsin`,
-  `rcos`, `rsqrt`, `rfloor`, `rfrac`, the tables `L_r` (radius), `L_a` (angle 0..255, 0 up, clockwise), `L_cs`
-  (plus-sign distance), `L_n`/`L_n2` (random per LED). libm is fine in `step` (once a frame). **`step` ≲ 0.6 ms on the
+  `rcos`, `rsqrt`, `rfloor`, `rfrac`, the tables `L_r` (radius), `L_a` (angle 0..255, 0 up, clockwise),
+  `L_n`/`L_n2` (random per LED). libm is fine in `step` (once a frame). **`step` ≲ 0.6 ms on the
   board**: it runs on one core before both start rendering, so whole-frame work there costs twice what it would in
   `render` — put per-LED work in `render`. Float divides are software on the S3 (~40+ cycles): multiply by a reciprocal.
 - **RAM**: ≤ 4 KB of static arrays per scene. Bigger buffers (a per-LED feedback buffer, particles…): `rave_alloc(n)`
@@ -127,7 +144,11 @@ Look at frames around single beats (a 0.5 s window, ~10 frames) to see the hits,
 
 Serial commands (115200): `scene NAME` (or its number), `auto` (hold / resume switching), `bg N`, `dbg`, `beats`, `perf`, `bench` (each
 building block's cycles per LED). `python3 tools/halo_serial.py PORT --cmd "scene dna" --shot dna.png` sends them and
-saves a screenshot. The show keeps the board busy: a command may run seconds late.
+saves a screenshot. The show keeps the board busy: a command may run late.
+
+`./build.sh --bench PORT` builds the same firmware with a test track in flash instead of what the microphones hear:
+`benchgo NAME` plays it to one scene, `benchgo show` to the whole show, always the same way and without a sound. The fps
+line comes every 5 s ("missed" should be 0); a USB power meter gives the rest.
 
 A room's noise, and laptop speakers without bass, make tuning by ear unreliable — tune on files: `tools/rave_sim.py
 --wav FILE.wav`, or `tools/rave_beats.py FILE.wav` for the beat and tempo detection alone.
