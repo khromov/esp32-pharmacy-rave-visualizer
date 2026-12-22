@@ -8,6 +8,7 @@
 // Serial (115200): "scene N|name", "auto" (switching on/off), "bg N", "dbg", "beats", "perf", "bench"; Halo's own ("shot" …).
 
 #include <Halo.h>
+#include <soc/rtc.h>
 #include "rave.h"
 #include "rave_audio.h"
 #include "scenes.h"
@@ -158,6 +159,32 @@ static void render_worker(void *) {
   }
 }
 
+// What the board never uses, off (each microphone start powers it up again): the ES8311 — the speaker's codec (0x18; as
+// Espressif's es8311_suspend) — and the ES7210's channels 3 and 4 (0x40): the board has two microphones, on 1 and 2.
+// Measured: 56 and 32 mW. For a sound from the speaker, leave the ES8311 alone
+static void audio_codecs_trim() {
+  static HaloI2c es_dev, adc_dev;
+  if (!es_dev) es_dev = halo_i2c(0x18);
+  if (es_dev) {
+    static const uint8_t es_down[][2] = {
+        {0x32, 0x00}, {0x17, 0x00}, {0x0E, 0xFF}, {0x12, 0x02}, {0x14, 0x00}, {0x0D, 0xFA},
+        {0x15, 0x00}, {0x02, 0x10}, {0x00, 0x00}, {0x00, 0x1F}, {0x01, 0x30}, {0x01, 0x00},
+        {0x45, 0x00}, {0x0D, 0xFC}, {0x02, 0x00},
+    };
+    for (const auto &r : es_down) halo_i2c_write(es_dev, r[0], r[1]);
+  }
+  if (!adc_dev) adc_dev = halo_i2c(0x40);
+  if (adc_dev) {
+    static const uint8_t adc_trim[][2] = {
+        {0x45, 0x00}, {0x46, 0x00},  // MIC3/4 PGA off
+        {0x49, 0xFF}, {0x4A, 0xFF},  // MIC3/4 power down
+        {0x4C, 0xFF}, {0x42, 0x00},  // MIC3/4 analog/ADC/bias power down
+        {0x01, 0x34},                // clock gate: MASTER_CLK_OFF | ADC34_MCLK_OFF | ANA34_CLK_OFF
+    };
+    for (const auto &r : adc_trim) halo_i2c_write(adc_dev, r[0], r[1]);
+  }
+}
+
 static volatile bool mic_ok;
 static volatile uint32_t mic_at;  // when to start the microphones (update does it: the first frame, then again if they fail)
 // The microphones' samples are read and analysed by a task on core 0 as they come, in the gaps while a frame is drawn
@@ -208,13 +235,23 @@ static void audio_task(void *) {
     vTaskDelay(pdMS_TO_TICKS(8));
   }
 }
+// The CPU's clock, changed between a frame's parts (update): PLL to PLL, so the buses, I2S and USB keep theirs. ESP-IDF's
+// own switch (soc/rtc.h), not a public call: look again when the core is updated
+static rtc_cpu_freq_config_t cpu_cfg_80, cpu_cfg_160, cpu_cfg_240;
+static int cpu_cur_mhz = 240;
+static inline void cpu_set_mhz(int mhz) {
+  if (mhz == cpu_cur_mhz) return;
+  rtc_clk_cpu_freq_set_config_fast(mhz == 80 ? &cpu_cfg_80 : mhz == 160 ? &cpu_cfg_160 : &cpu_cfg_240);
+  cpu_cur_mhz = mhz;
+}
+
 static volatile int cmd_scene = -1, cmd_bg = -1;
 static volatile bool cmd_auto;
 static uint32_t pf_n;
-static uint64_t pf_audio, pf_step, pf_render, pf_top, pf_wait;  // (cycles: 32 bits last a minute)
+static uint64_t pf_audio, pf_step, pf_render, pf_top, pf_wait;  // microseconds (the CPU's cycles change their length)
 static volatile bool cmd_perf;
 static void perf() {
-  const float n = pf_n ? 240000.0f * pf_n : 1;
+  const float n = pf_n ? 1000.0f * pf_n : 1;
   halo_logf("rave: %s: audio %.2f ms, step %.2f, render (both cores) %.2f (top half %.2f, then waiting for the bottom %.2f), over %lu frames\n",
             SCENES[show_scene].name, pf_audio / n, pf_step / n, pf_render / n, pf_top / n, pf_wait / n, (unsigned long)pf_n);
   pf_n = 0, pf_audio = pf_step = pf_render = pf_top = pf_wait = 0;
@@ -267,6 +304,7 @@ static void bench() {
 }
 
 static void update(float dt) {
+  cpu_set_mhz(240);
   if (cmd_bench) cmd_bench = false, bench();
   if (cmd_perf) cmd_perf = false, perf();
 #ifdef RAVE_BENCH
@@ -322,7 +360,7 @@ static void update(float dt) {
     halo_logf("benchgo: %s started\n", tgt >= SCENE_N ? "show" : SCENES[show_scene].name);
   }
 #endif
-  const uint32_t c0 = esp_cpu_get_cycle_count();
+  const int64_t t0 = esp_timer_get_time();
   halo_finger_update();
   if (halo_finger.tap || halo_boot_click()) show_next();
   if (cmd_scene >= 0) show_go(cmd_scene), cmd_scene = -1;
@@ -333,6 +371,7 @@ static void update(float dt) {
     mic_at = millis() + 2000;
     const int r = halo_mic_begin(22050);
     if (r > 0) {
+      audio_codecs_trim();
       xSemaphoreTake(au_mx, portMAX_DELAY);
       audio_init(r);
       xSemaphoreGive(au_mx);
@@ -340,25 +379,33 @@ static void update(float dt) {
     }
   }
   audio_frame(dt, millis());
-  const uint32_t c1 = esp_cpu_get_cycle_count();
+  const int64_t t1 = esp_timer_get_time();
   show_step_bg(dt);
   const bool need_bg = show_need_bg();
   w_do_bg = need_bg;
   xSemaphoreGive(w_bg_go);
   show_step_scenes(dt);
-  const uint32_t c2 = esp_cpu_get_cycle_count();
+  const int64_t t2 = esp_timer_get_time();
   xSemaphoreGive(w_rnd_go);
   if (need_bg) xSemaphoreTake(w_bg_top, portMAX_DELAY);
   show_render(0, LG / 2 - 1, false);
   compose_rows(0, LG / 2 - 1);
-  const uint32_t c3 = esp_cpu_get_cycle_count();
+  const int64_t t3 = esp_timer_get_time();
   xSemaphoreTake(w_done, portMAX_DELAY);
-  pf_top += c3 - c2, pf_wait += esp_cpu_get_cycle_count() - c3;
+  const int64_t t4 = esp_timer_get_time();
+  pf_top += t3 - t2, pf_wait += t4 - t3;
+  halo_heavy();  // (every frame goes out behind the panel's scan: no switching between the two ways)
   halo_damage_all();
-  pf_audio += c1 - c0, pf_step += c2 - c1, pf_render += esp_cpu_get_cycle_count() - c2, pf_n++;
+  pf_audio += t1 - t0, pf_step += t2 - t1, pf_render += t4 - t2, pf_n++;
+  // Drawing the bands and sending them (~10 ms) needs little: 80 MHz, unless this frame took long to make (33 mW)
+  const int64_t upd_us = t4 - t0;
+  cpu_set_mhz(upd_us < 5600 ? 80 : upd_us < 6600 ? 160 : 240);
 }
 
 void setup() {
+  rtc_clk_cpu_freq_mhz_to_config(80, &cpu_cfg_80);
+  rtc_clk_cpu_freq_mhz_to_config(160, &cpu_cfg_160);
+  rtc_clk_cpu_freq_mhz_to_config(240, &cpu_cfg_240);
   rave_init();
   compose_init();
   // Pre-build constant scene tables and keyframe bboxes once at boot so first entry/dissolve never spikes update()
@@ -395,6 +442,7 @@ void setup() {
   HaloConfig cfg;
   cfg.name = "rave";
   cfg.brightness = 220;
+  cfg.two_cores = false;  // (draw is quick enough for one: the other sleeps through it, 12 mW)
   halo_begin(update, draw, cfg);
   halo_command("scene", [](const char *a) {
     const int s = show_find(a);
@@ -406,9 +454,11 @@ void setup() {
   halo_command("bg", [](const char *a) { cmd_bg = constrain(atoi(a), 0, BG_N - 1); });
   halo_command("beats", [](const char *) { log_beats = !log_beats; });
   halo_command("dbg", [](const char *) {
-    halo_logf("rave: scene %s (%.1f s, %d beats)%s, bg %s, E %.2f bass %.2f mid %.2f treble %.2f, bpm %.0f, loud %.1f/%.1f, mic %s\n",
+    float m1 = -90, m2 = -90;
+    halo_mic_db2(m1, m2);
+    halo_logf("rave: scene %s (%.1f s, %d beats)%s, bg %s, E %.2f bass %.2f mid %.2f treble %.2f, bpm %.0f, loud %.1f/%.1f, mic %s (%.1f/%.1f dB)\n",
               SCENES[show_scene].name, show_age, show_beats, show_auto ? "" : " [held]", BG_NAMES[BG.mode], A.E, A.BASS,
-              A.MID, A.TREB, A.bpm, A.loud_s, A.loud_l, mic_ok ? "on" : "OFF");
+              A.MID, A.TREB, A.bpm, A.loud_s, A.loud_l, mic_ok ? "on" : "OFF", m1, m2);
   });
   halo_command("perf", [](const char *) { cmd_perf = true; });
 #ifdef RAVE_BENCH
